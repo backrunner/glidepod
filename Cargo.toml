@@ -29,7 +29,8 @@ glidepod-installer = { path = "crates/glidepod-installer" }
 debug = 1
 
 [profile.release]
-lto = "thin"
+opt-level = 3
+lto = "fat"
 codegen-units = 1
 strip = "debuginfo"
 
@@ -37,7 +38,16 @@ strip = "debuginfo"
 [profile.dev.package.sha2]
 opt-level = 3
 
-# App windows copy and convert millions of pixels per frame. Keep the real presentation
-# hot path optimized even in the development bundle, while retaining debug assertions.
+# App windows copy and present 120 Hz frames through IOSurface and GPUI. Keep the real
+# presentation, platform FFI, and UI hot paths optimized even in the development bundle.
 [profile.dev.package.glidepod-runtime]
+opt-level = 3
+
+[profile.dev.package.glidepod-macos]
+opt-level = 3
+
+[profile.dev.package.glidepod-ui]
+opt-level = 3
+
+[profile.dev.package.gpui]
 opt-level = 3

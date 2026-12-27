@@ -1,8 +1,11 @@
 use crate::touch_gestures::{Surface, TouchGestures};
 use crate::window_input::{Action, Update, WindowInput, keycode};
-use glidepod_macos::gestures::Gestures;
+use glidepod_macos::{
+    gestures::Gestures,
+    surface_layer::{IOSurfaceRing, SharedIOSurface, SurfaceLayer},
+};
 use glidepod_runtime::{
-    display::{AppWindow, Frame, PixelFormat},
+    display::AppWindow,
     input::{GamepadState, InputEvent},
 };
 use gpui::{prelude::*, *};
@@ -19,12 +22,12 @@ use std::{
 
 #[derive(Default)]
 struct PendingFrame {
-    value: Mutex<Option<Result<Frame, String>>>,
+    value: Mutex<Option<Result<SharedIOSurface, String>>>,
     consumed: Condvar,
 }
 
 impl PendingFrame {
-    fn take(&self) -> Option<Result<Frame, String>> {
+    fn take(&self) -> Option<Result<SharedIOSurface, String>> {
         let frame = self.value.lock().unwrap().take();
         self.consumed.notify_one();
         frame
@@ -39,7 +42,8 @@ pub struct AndroidWindow {
     input: WindowInput,
     files: crate::host_files::HostFiles,
     frames: Arc<PendingFrame>,
-    image: Option<Arc<RenderImage>>,
+    latest_surface: Option<SharedIOSurface>,
+    surface_layer: Option<SurfaceLayer>,
     error: Option<String>,
     frame_error: Option<String>,
     closed: bool,
@@ -109,6 +113,7 @@ impl AndroidWindow {
         let (frame_ready, frame_updates) = async_channel::bounded(1);
         std::thread::spawn(move || {
             let mut sequence = 0;
+            let mut ring = IOSurfaceRing::new();
             let mut notifications = session.subscribe_frames();
             while !stopped.load(Ordering::Acquire) {
                 // A paused/occluded consumer retains just one pending frame and stops
@@ -132,15 +137,18 @@ impl AndroidWindow {
                 let result = match notifications.as_mut() {
                     Ok(notifications) => match notifications.wait(Duration::from_millis(100)) {
                         Ok(false) => continue,
-                        Ok(true) => session.frame_in_format(sequence, PixelFormat::Bgra),
+                        Ok(true) => session.read_bgra_with(sequence, |w, h, copy_fn| {
+                            ring.write_next(w, h, copy_fn)
+                                .map_err(|e| anyhow::anyhow!(e))
+                        }),
                         Err(error) => Err(error),
                     },
                     Err(error) => Err(anyhow::anyhow!("{error:#}")),
                 };
                 match result {
-                    Ok(Some(frame)) => {
-                        sequence = frame.sequence;
-                        *output.value.lock().unwrap() = Some(Ok(frame));
+                    Ok(Some((meta, surface))) => {
+                        sequence = meta.sequence;
+                        *output.value.lock().unwrap() = Some(Ok(surface));
                         let _ = frame_ready.try_send(());
                     }
                     Ok(None) => {}
@@ -152,11 +160,18 @@ impl AndroidWindow {
                 }
             }
         });
-        // Wake GPUI on a new frame instead of adding another periodic timer's
-        // phase delay. The pixel slot and wake channel each hold at most one item.
+        // Present new IOSurfaces directly through Core Animation on the main thread,
+        // bypassing full-window GPUI layout/Metal redraws unless chrome or geometry changed.
         cx.spawn_in(window, async move |this, cx| {
             while frame_updates.recv().await.is_ok() {
-                if this.update_in(cx, |_, _, cx| cx.notify()).is_err() {
+                if this
+                    .update_in(cx, |this, window, cx| {
+                        if this.consume_pending_frame(window) {
+                            cx.notify();
+                        }
+                    })
+                    .is_err()
+                {
                     break;
                 }
             }
@@ -257,7 +272,8 @@ impl AndroidWindow {
             input,
             files,
             frames,
-            image: None,
+            latest_surface: None,
+            surface_layer: None,
             error: None,
             frame_error: None,
             closed: false,
@@ -328,6 +344,51 @@ impl AndroidWindow {
             }
         }
     }
+    fn ensure_native_attachments(&mut self, window: &Window) {
+        if (self.gestures.is_none() || self.surface_layer.is_none())
+            && let Ok(handle) = HasWindowHandle::window_handle(window)
+            && let RawWindowHandle::AppKit(handle) = handle.as_raw()
+        {
+            if self.gestures.is_none() {
+                self.gestures = Some(unsafe { Gestures::new(handle.ns_view) });
+            }
+            if self.surface_layer.is_none() {
+                let mut layer = unsafe { SurfaceLayer::new(handle.ns_view) };
+                if let (Some(layer), Some(surface)) = (&mut layer, &self.latest_surface) {
+                    layer.present(surface);
+                }
+                self.surface_layer = layer;
+            }
+        }
+    }
+    fn consume_pending_frame(&mut self, window: &Window) -> bool {
+        self.ensure_native_attachments(window);
+        let Some(pending) = self.frames.take() else {
+            return false;
+        };
+        match pending {
+            Ok(surface) => {
+                let mut need_gpui_render = self.frame_error.take().is_some()
+                    || self.bounds.size.width <= px(0.5)
+                    || self.bounds.size.height <= px(0.5);
+                if (surface.width, surface.height) != (self.width, self.height) {
+                    self.width = surface.width;
+                    self.height = surface.height;
+                    need_gpui_render = true;
+                }
+                if let Some(layer) = &mut self.surface_layer {
+                    layer.present(&surface);
+                }
+                self.latest_surface = Some(surface);
+                need_gpui_render
+            }
+            Err(err) => {
+                let changed = self.frame_error.as_deref() != Some(err.as_str());
+                self.frame_error = Some(err);
+                changed
+            }
+        }
+    }
     fn configure_gestures(&mut self, bounds: Bounds<Pixels>, window: &Window) {
         if self.bounds != bounds {
             for action in self.touch_gestures.cancel() {
@@ -340,27 +401,22 @@ impl AndroidWindow {
             }
         }
         self.bounds = bounds;
-        if self.gestures.is_none()
-            && let Ok(handle) = HasWindowHandle::window_handle(window)
-            && let RawWindowHandle::AppKit(handle) = handle.as_raw()
-        {
-            self.gestures = Some(unsafe { Gestures::new(handle.ns_view) });
+        self.ensure_native_attachments(window);
+        let rect = [
+            f32::from(bounds.origin.x) as f64,
+            f32::from(bounds.origin.y) as f64,
+            f32::from(bounds.size.width) as f64,
+            f32::from(bounds.size.height) as f64,
+        ];
+        if let Some(layer) = &mut self.surface_layer {
+            layer.configure(rect, !self.closed);
         }
         let enabled = self.input.active()
             && window.is_window_active()
             && !self.touch_down
             && self.mouse_buttons == 0;
         if let Some(gestures) = &mut self.gestures {
-            gestures.configure(
-                [
-                    f32::from(bounds.origin.x) as f64,
-                    f32::from(bounds.origin.y) as f64,
-                    f32::from(bounds.size.width) as f64,
-                    f32::from(bounds.size.height) as f64,
-                ],
-                enabled,
-                !self.mouse_mode,
-            );
+            gestures.configure(rect, enabled, !self.mouse_mode);
         }
     }
     fn touch(&mut self, p: (f32, f32), second: bool, initial: bool) {
@@ -563,30 +619,14 @@ impl Render for AndroidWindow {
             self.files.error = Some(e.to_string());
         }
         if self.closed {
+            if let Some(layer) = &mut self.surface_layer {
+                layer.configure([0.; 4], false);
+            }
             window.remove_window();
         }
         let dark = gpui_component::Theme::global(cx).mode.is_dark();
         let colors = crate::palette(dark);
-        // Replace images only when GPUI actually draws. Timer updates can continue
-        // while hidden; retaining retired images there would grow without a bound.
-        let frame = self.frames.take();
-        if let Some(frame) = frame {
-            match frame {
-                Ok(frame) => {
-                    debug_assert_eq!(frame.format, PixelFormat::Bgra);
-                    if let Some(buffer) =
-                        image::RgbaImage::from_raw(frame.width, frame.height, frame.pixels)
-                    {
-                        let next = Arc::new(RenderImage::new([image::Frame::new(buffer)]));
-                        if let Some(old) = self.image.replace(next) {
-                            let _ = window.drop_image(old);
-                        }
-                        self.frame_error = None;
-                    }
-                }
-                Err(e) => self.frame_error = Some(e),
-            }
-        }
+        let _ = self.consume_pending_frame(window);
         let available = window.viewport_size();
         let footer = if self.error.is_some()
             || self.frame_error.is_some()
@@ -704,41 +744,34 @@ impl Render for AndroidWindow {
             );
         }
         root.child(
-            surface
-                .children(
-                    self.image
-                        .clone()
-                        .map(|image| img(image).size_full().object_fit(ObjectFit::Contain)),
-                )
-                .child(
-                    canvas(
-                        move |bounds, window, cx| {
-                            let _ = entity
-                                .update(cx, |this, _| this.configure_gestures(bounds, window));
-                        },
-                        move |bounds, _, window, cx| {
-                            // A held drag keeps moving when it leaves the surface or window.
-                            // The ordinary div move handler only runs inside its hitbox.
-                            window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
-                                if phase == DispatchPhase::Bubble {
-                                    let _ =
-                                        pointer_entity.update(cx, |this, _| this.mouse_move(event));
-                                }
-                            });
-                            if !raw {
-                                window.handle_input(
-                                    &input_focus,
-                                    ElementInputHandler::new(bounds, input_entity),
-                                    cx,
-                                );
+            surface.child(
+                canvas(
+                    move |bounds, window, cx| {
+                        let _ =
+                            entity.update(cx, |this, _| this.configure_gestures(bounds, window));
+                    },
+                    move |bounds, _, window, cx| {
+                        // A held drag keeps moving when it leaves the surface or window.
+                        // The ordinary div move handler only runs inside its hitbox.
+                        window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
+                            if phase == DispatchPhase::Bubble {
+                                let _ = pointer_entity.update(cx, |this, _| this.mouse_move(event));
                             }
-                        },
-                    )
-                    .absolute()
-                    .top_0()
-                    .left_0()
-                    .size_full(),
-                ),
+                        });
+                        if !raw {
+                            window.handle_input(
+                                &input_focus,
+                                ElementInputHandler::new(bounds, input_entity),
+                                cx,
+                            );
+                        }
+                    },
+                )
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full(),
+            ),
         )
         .child(
             div()

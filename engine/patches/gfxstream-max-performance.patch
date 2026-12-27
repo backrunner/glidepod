@@ -1,0 +1,521 @@
+diff --git a/host/frame_buffer.cpp b/host/frame_buffer.cpp
+index 5796790..b581dcb 100644
+--- a/host/frame_buffer.cpp
++++ b/host/frame_buffer.cpp
+@@ -415,6 +415,8 @@ class FrameBuffer::Impl : public gfxstream::base::EventNotificationSupport<Frame
+     void readColorBuffer(HandleType p_colorbuffer, int x, int y, int width, int height,
+                          GfxstreamFormat pixelsFormat, void* pixels,
+                          uint64_t outPixelsSize = std::numeric_limits<uint64_t>::max());
++    bool readColorBufferFast(HandleType p_colorbuffer, uint32_t width, uint32_t height,
++                             void* pixels, uint64_t outPixelsSize, bool swizzleRb);
+     void readColorBufferDeprecated(HandleType p_colorbuffer, int x, int y, int width, int height,
+                                    GLenum format, GLenum type, void* pixels,
+                                    uint64_t outPixelsSize = std::numeric_limits<uint64_t>::max());
+@@ -2563,6 +2565,16 @@ void FrameBuffer::Impl::readBuffer(HandleType handle, uint64_t offset, uint64_t
+     buffer->readToBytes(offset, size, bytes);
+ }
+ 
++bool FrameBuffer::Impl::readColorBufferFast(HandleType p_colorbuffer, uint32_t width,
++                                            uint32_t height, void* outPixels,
++                                            uint64_t outPixelsSize, bool swizzleRb) {
++    if (m_emulationVk && !m_emulationGl) {
++        return m_emulationVk->readColorBufferToBytesAsyncSafe(p_colorbuffer, width, height,
++                                                              outPixels, outPixelsSize, swizzleRb);
++    }
++    return false;
++}
++
+ void FrameBuffer::Impl::readColorBuffer(HandleType p_colorbuffer, int x, int y, int width,
+                                         int height, GfxstreamFormat pixelsFormat, void* outPixels,
+                                         uint64_t outPixelsSize) {
+@@ -5199,6 +5211,12 @@ void FrameBuffer::readColorBuffer(HandleType p_colorbuffer, int x, int y, int wi
+     mImpl->readColorBuffer(p_colorbuffer, x, y, width, height, pixelsFormat, pixels, outPixelsSize);
+ }
+ 
++bool FrameBuffer::readColorBufferFast(HandleType p_colorbuffer, uint32_t width, uint32_t height,
++                                      void* pixels, uint64_t outPixelsSize, bool swizzleRb) {
++    return mImpl->readColorBufferFast(p_colorbuffer, width, height, pixels, outPixelsSize,
++                                      swizzleRb);
++}
++
+ void FrameBuffer::readColorBufferDeprecated(HandleType colorbuffer, int x, int y, int width,
+                                             int height, GLenum pixelsFormat, GLenum pixelsType,
+                                             void* pixels, uint64_t pixelsSize) {
+diff --git a/host/frame_buffer.h b/host/frame_buffer.h
+index 0b18ceb..3609f1f 100644
+--- a/host/frame_buffer.h
++++ b/host/frame_buffer.h
+@@ -213,6 +213,8 @@ class FrameBuffer : public gfxstream::base::EventNotificationSupport<FrameBuffer
+     // |outPixelsSize| is the size of buffer
+     void readColorBuffer(HandleType p_colorbuffer, int x, int y, int width, int height,
+                          GfxstreamFormat pixelsFormat, void* pixels, uint64_t outPixelsSize);
++    bool readColorBufferFast(HandleType p_colorbuffer, uint32_t width, uint32_t height,
++                             void* pixels, uint64_t outPixelsSize, bool swizzleRb);
+     void readColorBufferDeprecated(HandleType p_colorbuffer, int x, int y, int width, int height,
+                                    GLenum format, GLenum type, void* pixels,
+                                    uint64_t outPixelsSize);
+diff --git a/host/include/gfxstream/virtio-gpu-gfxstream-renderer.h b/host/include/gfxstream/virtio-gpu-gfxstream-renderer.h
+index 83580c4..f7077ed 100644
+--- a/host/include/gfxstream/virtio-gpu-gfxstream-renderer.h
++++ b/host/include/gfxstream/virtio-gpu-gfxstream-renderer.h
+@@ -195,6 +195,9 @@ VG_EXPORT int stream_renderer_transfer_read_iov(uint32_t handle, uint32_t ctx_id
+                                                 uint32_t stride, uint32_t layer_stride,
+                                                 struct stream_renderer_box* box, uint64_t offset,
+                                                 struct iovec* iov, int iovec_cnt);
++VG_EXPORT int stream_renderer_read_color_buffer_mt(uint32_t handle, uint32_t width,
++                                                   uint32_t height, uint8_t* out_pixels,
++                                                   uint64_t out_size, uint32_t want_bgra_swizzle);
+ VG_EXPORT int stream_renderer_transfer_write_iov(uint32_t handle, uint32_t ctx_id, int level,
+                                                  uint32_t stride, uint32_t layer_stride,
+                                                  struct stream_renderer_box* box, uint64_t offset,
+diff --git a/host/virtio_gpu_gfxstream_renderer.cpp b/host/virtio_gpu_gfxstream_renderer.cpp
+index 3f58cca..a33bb54 100644
+--- a/host/virtio_gpu_gfxstream_renderer.cpp
++++ b/host/virtio_gpu_gfxstream_renderer.cpp
+@@ -373,6 +373,20 @@ VG_EXPORT int stream_renderer_transfer_read_iov(uint32_t handle, uint32_t ctx_id
+     return sFrontend()->transferReadIov(handle, offset, box, iov, iovec_cnt);
+ }
+ 
++VG_EXPORT int stream_renderer_read_color_buffer_mt(uint32_t handle, uint32_t width,
++                                                   uint32_t height, uint8_t* out_pixels,
++                                                   uint64_t out_size,
++                                                   uint32_t want_bgra_swizzle) {
++    auto* fb = FrameBuffer::getFB();
++    if (!fb) {
++        return -EINVAL;
++    }
++    return fb->readColorBufferFast(handle, width, height, out_pixels, out_size,
++                                   want_bgra_swizzle != 0)
++               ? 0
++               : -EINVAL;
++}
++
+ VG_EXPORT int stream_renderer_transfer_write_iov(uint32_t handle, uint32_t ctx_id, int level,
+                                                  uint32_t stride, uint32_t layer_stride,
+                                                  struct stream_renderer_box* box, uint64_t offset,
+diff --git a/host/virtio_gpu_resource.cpp b/host/virtio_gpu_resource.cpp
+index 6a14644..6a55039 100644
+--- a/host/virtio_gpu_resource.cpp
++++ b/host/virtio_gpu_resource.cpp
+@@ -481,6 +481,27 @@ int VirtioGpuResource::GetCaching(uint32_t* outCaching) const {
+ // copy into display buffers.
+ int VirtioGpuResource::TransferRead(uint64_t offset, stream_renderer_box* box,
+                                     std::optional<std::vector<struct iovec>> iovs) {
++    // Fast path: full 2D ColorBuffer readback into a single contiguous destination iovec.
++    // Bypass allocating and copying through mLinear completely.
++    if (mResourceType == VirtioGpuResourceType::COLOR_BUFFER && offset == 0 && box &&
++        mCreateArgs && box->x == 0 && box->y == 0 && box->z == 0 &&
++        box->w == mCreateArgs->width && box->h == mCreateArgs->height &&
++        iovs && iovs->size() == 1 && (*iovs)[0].iov_base != nullptr) {
++        auto formatOpt = ToGfxstreamFormat(mCreateArgs->format);
++        if (formatOpt && !IsYuvFormat(*formatOpt)) {
++            size_t requiredSize = GetTransferSize(mCreateArgs->format, mCreateArgs->width,
++                                                  mCreateArgs->height, 0, 0, mCreateArgs->width,
++                                                  mCreateArgs->height);
++            if ((*iovs)[0].iov_len >= requiredSize) {
++                FrameBuffer::getFB()->readColorBuffer(mCreateArgs->handle, 0, 0,
++                                                      mCreateArgs->width, mCreateArgs->height,
++                                                      *formatOpt, (*iovs)[0].iov_base,
++                                                      (*iovs)[0].iov_len);
++                return 0;
++            }
++        }
++    }
++
+     // First, copy from the underlying backend resource to this resource's linear buffer:
+     int ret = 0;
+     if (mResourceType == VirtioGpuResourceType::BLOB) {
+diff --git a/host/vulkan/vk_common_operations.cpp b/host/vulkan/vk_common_operations.cpp
+index aba4ea2..2f3714d 100644
+--- a/host/vulkan/vk_common_operations.cpp
++++ b/host/vulkan/vk_common_operations.cpp
+@@ -53,6 +53,9 @@
+ #include <CoreFoundation/CoreFoundation.h>
+ #include <vulkan/vulkan_beta.h>  // for MoltenVK portability extensions
+ #endif
++#if defined(__aarch64__)
++#include <arm_neon.h>
++#endif
+ 
+ #if defined(__QNX__)
+ #include "platform_helper_qnx.h"
+@@ -1766,6 +1769,7 @@ void VkEmulation::initFeatures(Features features) {
+ }
+ 
+ VkEmulation::~VkEmulation() {
++    std::lock_guard<std::mutex> workerLock(mReadbackWorkerMutex);
+     std::lock_guard<std::mutex> lock(mMutex);
+ 
+     mCompositorVk.reset();
+@@ -1779,6 +1783,16 @@ VkEmulation::~VkEmulation() {
+         }
+ 
+         mStaging.destroy(mDvk, mDevice);
++        mReadbackStaging.destroy(mDvk, mDevice);
++        if (mReadbackFence != VK_NULL_HANDLE) {
++            mDvk->vkDestroyFence(mDevice, mReadbackFence, nullptr);
++        }
++        if (mReadbackCommandPool != VK_NULL_HANDLE) {
++            if (mReadbackCommandBuffer != VK_NULL_HANDLE) {
++                mDvk->vkFreeCommandBuffers(mDevice, mReadbackCommandPool, 1, &mReadbackCommandBuffer);
++            }
++            mDvk->vkDestroyCommandPool(mDevice, mReadbackCommandPool, nullptr);
++        }
+ 
+         mDvk->vkDestroyFence(mDevice, mCommandBufferFence, nullptr);
+         mDvk->vkFreeCommandBuffers(mDevice, mCommandPool, 1, &mCommandBuffer);
+@@ -3310,8 +3324,11 @@ bool VkEmulation::teardownVkColorBufferLocked(uint32_t colorBufferHandle) {
+     return true;
+ }
+ 
+-bool VkEmulation::teardownVkColorBuffer(uint32_t colorBufferHandle) {
+-    std::lock_guard<std::mutex> lock(mMutex);
++bool VkEmulation::teardownVkColorBuffer(uint32_t colorBufferHandle) NO_THREAD_SAFETY_ANALYSIS {
++    std::unique_lock<std::mutex> lock(mMutex);
++    while (mActiveReadbackCount > 0 && mActiveReadbackHandle == colorBufferHandle) {
++        mReadbackDoneCv.wait(lock);
++    }
+     return teardownVkColorBufferLocked(colorBufferHandle);
+ }
+ 
+@@ -3399,6 +3416,256 @@ bool VkEmulation::readColorBufferToBytes(uint32_t colorBufferHandle, uint32_t x,
+     return readColorBufferToBytesLocked(colorBufferHandle, x, y, w, h, outPixels, outPixelsSize);
+ }
+ 
++static void copyAndSwizzleRgbaBgra(const uint8_t* src, uint8_t* dst, size_t byteCount) {
++    size_t i = 0;
++#if defined(__aarch64__)
++    const uint8x16_t perm = {2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15};
++    for (; i + 64 <= byteCount; i += 64) {
++        uint8x16_t v0 = vld1q_u8(src + i);
++        uint8x16_t v1 = vld1q_u8(src + i + 16);
++        uint8x16_t v2 = vld1q_u8(src + i + 32);
++        uint8x16_t v3 = vld1q_u8(src + i + 48);
++        vst1q_u8(dst + i, vqtbl1q_u8(v0, perm));
++        vst1q_u8(dst + i + 16, vqtbl1q_u8(v1, perm));
++        vst1q_u8(dst + i + 32, vqtbl1q_u8(v2, perm));
++        vst1q_u8(dst + i + 48, vqtbl1q_u8(v3, perm));
++    }
++    for (; i + 16 <= byteCount; i += 16) {
++        vst1q_u8(dst + i, vqtbl1q_u8(vld1q_u8(src + i), perm));
++    }
++#endif
++    for (; i + 4 <= byteCount; i += 4) {
++        uint8_t r = src[i];
++        uint8_t g = src[i + 1];
++        uint8_t b = src[i + 2];
++        uint8_t a = src[i + 3];
++        dst[i] = b;
++        dst[i + 1] = g;
++        dst[i + 2] = r;
++        dst[i + 3] = a;
++    }
++}
++
++bool VkEmulation::readColorBufferToBytesAsyncSafe(uint32_t colorBufferHandle, uint32_t w,
++                                                  uint32_t h, void* outPixels,
++                                                  uint64_t outPixelsSize,
++                                                  bool swizzleRb) NO_THREAD_SAFETY_ANALYSIS {
++    std::lock_guard<std::mutex> workerLock(mReadbackWorkerMutex);
++    auto vk = mDvk;
++    if (!vk || !outPixels) {
++        return false;
++    }
++
++    TransferInfo transferInfo;
++    VkExtent3D imageExtent = {};
++    VkDeviceSize bufferCopySize = 0;
++    const uint64_t outByteCount = static_cast<uint64_t>(w) * static_cast<uint64_t>(h) * 4ULL;
++    bool effectiveSwizzle = false;
++
++    {
++        std::lock_guard<std::mutex> lock(mMutex);
++        auto colorBufferInfo = gfxstream::base::find(mColorBuffers, colorBufferHandle);
++        if (!colorBufferInfo || !colorBufferInfo->image) {
++            return false;
++        }
++        if (w != colorBufferInfo->imageCreateInfoShallow.extent.width ||
++            h != colorBufferInfo->imageCreateInfoShallow.extent.height) {
++            return false;
++        }
++        const VkFormat vkFmt = colorBufferInfo->imageCreateInfoShallow.format;
++        if (!getFormatTransferInfo(vkFmt, colorBufferInfo->imageCreateInfoShallow.extent,
++                                   &transferInfo)) {
++            return false;
++        }
++        imageExtent = colorBufferInfo->imageCreateInfoShallow.extent;
++        bufferCopySize = transferInfo.stagingBufferCopySize;
++        if (outByteCount == 0 || outByteCount > outPixelsSize) {
++            return false;
++        }
++        if (!transferInfo.unpackFunction && bufferCopySize != outByteCount) {
++            return false;
++        }
++        if (swizzleRb) {
++            const bool isRgbaOrder = (vkFmt == VK_FORMAT_R8G8B8A8_UNORM ||
++                                      vkFmt == VK_FORMAT_R8G8B8A8_SRGB ||
++                                      vkFmt == VK_FORMAT_R8G8B8_UNORM ||
++                                      vkFmt == VK_FORMAT_R8G8B8_SRGB);
++            const bool isBgraOrder = (vkFmt == VK_FORMAT_B8G8R8A8_UNORM ||
++                                      vkFmt == VK_FORMAT_B8G8R8A8_SRGB);
++            if (!isRgbaOrder && !isBgraOrder) {
++                return false;
++            }
++            effectiveSwizzle = isRgbaOrder;
++        }
++
++        if (mReadbackCommandPool == VK_NULL_HANDLE) {
++            VkCommandPoolCreateInfo poolCi = {
++                .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
++                .pNext = nullptr,
++                .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
++                .queueFamilyIndex = mQueueFamilyIndex,
++            };
++            if (vk->vkCreateCommandPool(mDevice, &poolCi, nullptr, &mReadbackCommandPool) != VK_SUCCESS) {
++                return false;
++            }
++            VkCommandBufferAllocateInfo cbAi = {
++                .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
++                .pNext = nullptr,
++                .commandPool = mReadbackCommandPool,
++                .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
++                .commandBufferCount = 1,
++            };
++            if (vk->vkAllocateCommandBuffers(mDevice, &cbAi, &mReadbackCommandBuffer) != VK_SUCCESS) {
++                return false;
++            }
++            VkFenceCreateInfo fenceCi = {
++                .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO,
++                .pNext = nullptr,
++                .flags = 0,
++            };
++            if (vk->vkCreateFence(mDevice, &fenceCi, nullptr, &mReadbackFence) != VK_SUCCESS) {
++                return false;
++            }
++        }
++
++        if (mReadbackStaging.mBuffer == VK_NULL_HANDLE || mReadbackStaging.mAllocationSize < bufferCopySize) {
++            if (mReadbackStaging.mBuffer != VK_NULL_HANDLE) {
++                mReadbackStaging.destroy(vk, mDevice);
++            }
++            VkDeviceSize allocBytes = std::max(kDefaultStagingBufferSize, bufferCopySize);
++            if (!mReadbackStaging.create(vk, mDevice, &mDeviceInfo.memProps, mDebugUtilsHelper, allocBytes)) {
++                return false;
++            }
++        }
++
++        const VkImageLayout oldLayout = colorBufferInfo->currentLayout;
++        const VkImageLayout transferSrcLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
++        const VkCommandBufferBeginInfo beginInfo = {
++            .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
++            .pNext = nullptr,
++            .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
++        };
++        if (vk->vkBeginCommandBuffer(mReadbackCommandBuffer, &beginInfo) != VK_SUCCESS) {
++            return false;
++        }
++        const VkImageAspectFlags aspectMask =
++            getFormatAspects(colorBufferInfo->imageCreateInfoShallow.format);
++        const VkImageMemoryBarrier toTransferSrc = {
++            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
++            .pNext = nullptr,
++            .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT,
++            .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
++            .oldLayout = oldLayout,
++            .newLayout = transferSrcLayout,
++            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
++            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
++            .image = colorBufferInfo->image,
++            .subresourceRange = {aspectMask, 0, 1, 0, 1},
++        };
++        vk->vkCmdPipelineBarrier(mReadbackCommandBuffer, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
++                                 VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1,
++                                 &toTransferSrc);
++        vk->vkCmdCopyImageToBuffer(mReadbackCommandBuffer, colorBufferInfo->image, transferSrcLayout,
++                                   mReadbackStaging.mBuffer,
++                                   transferInfo.bufferImageCopies.size(),
++                                   transferInfo.bufferImageCopies.data());
++        if (oldLayout != VK_IMAGE_LAYOUT_UNDEFINED) {
++            const VkImageMemoryBarrier restore = {
++                .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
++                .pNext = nullptr,
++                .srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
++                .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
++                .oldLayout = transferSrcLayout,
++                .newLayout = oldLayout,
++                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
++                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
++                .image = colorBufferInfo->image,
++                .subresourceRange = {aspectMask, 0, 1, 0, 1},
++            };
++            vk->vkCmdPipelineBarrier(mReadbackCommandBuffer, VK_PIPELINE_STAGE_TRANSFER_BIT,
++                                     VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr,
++                                     1, &restore);
++        }
++        if (vk->vkEndCommandBuffer(mReadbackCommandBuffer) != VK_SUCCESS) {
++            return false;
++        }
++        const VkSubmitInfo submitInfo = {
++            .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
++            .pNext = nullptr,
++            .waitSemaphoreCount = 0,
++            .pWaitSemaphores = nullptr,
++            .pWaitDstStageMask = nullptr,
++            .commandBufferCount = 1,
++            .pCommandBuffers = &mReadbackCommandBuffer,
++            .signalSemaphoreCount = 0,
++            .pSignalSemaphores = nullptr,
++        };
++        {
++            gfxstream::base::AutoLock queueLock(*mQueueLock);
++            if (vk->vkQueueSubmit(mQueue, 1, &submitInfo, mReadbackFence) != VK_SUCCESS) {
++                return false;
++            }
++        }
++        if (oldLayout == VK_IMAGE_LAYOUT_UNDEFINED) {
++            colorBufferInfo->currentLayout = transferSrcLayout;
++        }
++        mActiveReadbackHandle = colorBufferHandle;
++        mActiveReadbackCount++;
++    }
++
++    // Wait for GPU readback completion WITHOUT holding VkEmulation::mMutex or FrameBuffer::m_lock!
++    static constexpr uint64_t kMaxWaitNs = 5ULL * 1000ULL * 1000ULL * 1000ULL;
++    VkResult waitRes = vk->vkWaitForFences(mDevice, 1, &mReadbackFence, VK_TRUE, kMaxWaitNs);
++    if (waitRes == VK_TIMEOUT) {
++        waitRes = vk->vkWaitForFences(mDevice, 1, &mReadbackFence, VK_TRUE, kMaxWaitNs * 2);
++    }
++    bool ok = (waitRes == VK_SUCCESS);
++    if (!ok) {
++        gfxstream::base::AutoLock queueLock(*mQueueLock);
++        vk->vkQueueWaitIdle(mQueue);
++        vk->vkResetFences(mDevice, 1, &mReadbackFence);
++    }
++    if (ok) {
++        vk->vkResetFences(mDevice, 1, &mReadbackFence);
++        if (!mReadbackStaging.mIsHostCoherent) {
++            const VkMappedMemoryRange toInvalidate = {
++                .sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE,
++                .pNext = nullptr,
++                .memory = mReadbackStaging.mMemory,
++                .offset = 0,
++                .size = VK_WHOLE_SIZE,
++            };
++            vk->vkInvalidateMappedMemoryRanges(mDevice, 1, &toInvalidate);
++        }
++        if (transferInfo.unpackFunction) {
++            transferInfo.unpackFunction(imageExtent,
++                                        static_cast<const uint8_t*>(mReadbackStaging.mMappedPtr),
++                                        static_cast<uint8_t*>(outPixels));
++            if (effectiveSwizzle) {
++                copyAndSwizzleRgbaBgra(static_cast<const uint8_t*>(outPixels),
++                                       static_cast<uint8_t*>(outPixels),
++                                       static_cast<size_t>(outByteCount));
++            }
++        } else if (effectiveSwizzle) {
++            copyAndSwizzleRgbaBgra(static_cast<const uint8_t*>(mReadbackStaging.mMappedPtr),
++                                   static_cast<uint8_t*>(outPixels),
++                                   static_cast<size_t>(outByteCount));
++        } else {
++            std::memcpy(outPixels, mReadbackStaging.mMappedPtr, static_cast<size_t>(outByteCount));
++        }
++    }
++
++    {
++        std::lock_guard<std::mutex> lock(mMutex);
++        mActiveReadbackHandle = 0;
++        if (mActiveReadbackCount > 0) {
++            mActiveReadbackCount--;
++        }
++        mReadbackDoneCv.notify_all();
++    }
++    return ok;
++}
++
+ bool VkEmulation::readColorBufferToBytesLocked(uint32_t colorBufferHandle, uint32_t x, uint32_t y,
+                                                uint32_t w, uint32_t h, void* outPixels,
+                                                uint64_t outPixelsSize) {
+diff --git a/host/vulkan/vk_common_operations.h b/host/vulkan/vk_common_operations.h
+index 840d6f1..26805d5 100644
+--- a/host/vulkan/vk_common_operations.h
++++ b/host/vulkan/vk_common_operations.h
+@@ -17,8 +17,10 @@
+ #include <vulkan/vulkan.h>
+ 
+ #include <atomic>
++#include <condition_variable>
+ #include <functional>
+ #include <memory>
++#include <mutex>
+ #include <unordered_map>
+ #include <unordered_set>
+ #include <vector>
+@@ -401,6 +403,8 @@ class VkEmulation {
+     bool readColorBufferToBytes(uint32_t colorBufferHandle, std::vector<uint8_t>* bytes);
+     bool readColorBufferToBytes(uint32_t colorBufferHandle, uint32_t x, uint32_t y, uint32_t w,
+                                 uint32_t h, void* outPixels, uint64_t outPixelsSize);
++    bool readColorBufferToBytesAsyncSafe(uint32_t colorBufferHandle, uint32_t w, uint32_t h,
++                                         void* outPixels, uint64_t outPixelsSize, bool swizzleRb);
+     bool readColorBufferPixelsScaled(uint32_t colorBufferHandle, int pixelsWidth, int pixelsHeight,
+                                      GFXSTREAM_ROTATION pixelsRotation, const Rect& rect,
+                                      GfxstreamFormat pixelsFormat, void* outPixels,
+@@ -688,6 +692,17 @@ class VkEmulation {
+     // Staging buffer to perform reads and updates on color buffers.
+     StagingBuffer mStaging GUARDED_BY(mMutex);
+ 
++    // Dedicated off-thread readback staging/command resources so host display readback
++    // waits on GPU fences without holding VkEmulation::mMutex or FrameBuffer::m_lock.
++    std::mutex mReadbackWorkerMutex;
++    std::condition_variable mReadbackDoneCv;
++    VkCommandPool mReadbackCommandPool = VK_NULL_HANDLE;
++    VkCommandBuffer mReadbackCommandBuffer = VK_NULL_HANDLE;
++    VkFence mReadbackFence = VK_NULL_HANDLE;
++    StagingBuffer mReadbackStaging;
++    uint32_t mActiveReadbackHandle = 0;
++    uint32_t mActiveReadbackCount = 0;
++
+     // ColorBuffers are intended to back the guest's shareable images.
+     // For example:
+     // Android: gralloc
+diff --git a/host/vulkan/vulkan_dispatch.cpp b/host/vulkan/vulkan_dispatch.cpp
+index 4a64b48..4dd764d 100644
+--- a/host/vulkan/vulkan_dispatch.cpp
++++ b/host/vulkan/vulkan_dispatch.cpp
+@@ -180,22 +180,21 @@ static void initIcdPaths(bool forTesting) {
+             // 3: Log errors, warnings and informational messages.
+             // 4: Log errors, warnings, infos and debug messages.
+             const char* logLevelValue = verboseLogs ? "4" : "1";
+-            gfxstream::base::setEnvironmentVariable("MVK_CONFIG_LOG_LEVEL", logLevelValue);
+-
+-            //  Limit MoltenVK to use single queue, as some older ANGLE versions
+-            //  expect this for -guest-angle to work.
+-            //  0: Limit Vulkan to a single queue, with no explicit semaphore
+-            //  synchronization, and use Metal's implicit guarantees that all operations
+-            //  submitted to a queue will give the same result as if they had been run in
+-            //  submission order.
+-            gfxstream::base::setEnvironmentVariable("MVK_CONFIG_VK_SEMAPHORE_SUPPORT_STYLE", "0");
+-
+-            // TODO(b/364055067)
+-            // MVK_CONFIG_USE_METAL_ARGUMENT_BUFFERS is not working correctly
+-            gfxstream::base::setEnvironmentVariable("MVK_CONFIG_USE_METAL_ARGUMENT_BUFFERS", "0");
+-
+-            // MVK_CONFIG_USE_MTLHEAP is required for VK_EXT_external_memory_metal
+-            gfxstream::base::setEnvironmentVariable("MVK_CONFIG_USE_MTLHEAP", "1");
++            if (gfxstream::base::getEnvironmentVariable("MVK_CONFIG_LOG_LEVEL").empty()) {
++                gfxstream::base::setEnvironmentVariable("MVK_CONFIG_LOG_LEVEL", logLevelValue);
++            }
++
++            if (gfxstream::base::getEnvironmentVariable("MVK_CONFIG_VK_SEMAPHORE_SUPPORT_STYLE").empty()) {
++                gfxstream::base::setEnvironmentVariable("MVK_CONFIG_VK_SEMAPHORE_SUPPORT_STYLE", "0");
++            }
++
++            if (gfxstream::base::getEnvironmentVariable("MVK_CONFIG_USE_METAL_ARGUMENT_BUFFERS").empty()) {
++                gfxstream::base::setEnvironmentVariable("MVK_CONFIG_USE_METAL_ARGUMENT_BUFFERS", "0");
++            }
++
++            if (gfxstream::base::getEnvironmentVariable("MVK_CONFIG_USE_MTLHEAP").empty()) {
++                gfxstream::base::setEnvironmentVariable("MVK_CONFIG_USE_MTLHEAP", "1");
++            }
+         }
+ #else
+         // By default, on other platforms, just use whatever the system

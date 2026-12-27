@@ -8,6 +8,7 @@ fn main() {
     println!("cargo:rerun-if-changed=src/files.m");
     println!("cargo:rerun-if-changed=src/gestures.m");
     println!("cargo:rerun-if-changed=src/launchers.m");
+    println!("cargo:rerun-if-changed=src/surface_layer.m");
     println!("cargo:rerun-if-changed=src/tray");
     println!("cargo:rerun-if-changed=src/process_usage.c");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
@@ -20,6 +21,7 @@ fn main() {
             .file("src/files.m")
             .file("src/gestures.m")
             .file("src/launchers.m")
+            .file("src/surface_layer.m")
             .flag("-fobjc-arc")
             .warnings_into_errors(true)
             .compile("glidepod_gamepad");
@@ -38,6 +40,9 @@ fn main() {
         println!("cargo:rustc-link-lib=framework=vmnet");
         println!("cargo:rustc-link-lib=framework=CoreLocation");
         println!("cargo:rustc-link-lib=framework=UserNotifications");
+        println!("cargo:rustc-link-lib=framework=IOSurface");
+        println!("cargo:rustc-link-lib=framework=QuartzCore");
+        println!("cargo:rustc-link-lib=framework=CoreGraphics");
     }
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos")
         && std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("aarch64")

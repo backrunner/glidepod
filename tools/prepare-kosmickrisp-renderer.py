@@ -18,6 +18,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--sdk', type=Path, required=True, help='Locally extracted SDK root containing macOS/')
     parser.add_argument('--base-renderer', type=Path, default=ROOT / '.cache/upstream/avo/build/gfxstream')
+    parser.add_argument('--gfxstream-dylib', type=Path,
+                        help='Optional patched libgfxstream_backend.dylib (e.g. from build-metal-renderer.py --max-perf)')
     args = parser.parse_args()
     lock_path = ROOT / 'engine/kosmickrisp-renderer-lock.json'
     base_lock_path = ROOT / 'engine/metal-renderer-lock.json'
@@ -31,7 +33,8 @@ def main():
     assert len(files) == 2
     for f in files:
         assert sha(args.base_renderer / f['path']) == f['sha256'], f"Changed base artifact: {f['path']}"
-    identity = hashlib.sha256((sha(lock_path) + sha(base_lock_path)).encode()).hexdigest()[:16]
+    extra = sha(args.gfxstream_dylib) if args.gfxstream_dylib else ''
+    identity = hashlib.sha256((sha(lock_path) + sha(base_lock_path) + extra).encode()).hexdigest()[:16]
     output = ROOT / '.cache/kosmickrisp-renderer' / identity
     if output.exists():
         record = json.loads((output / 'build.json').read_text())
@@ -46,7 +49,10 @@ def main():
         for f in files:
             target = stage / f['path']
             target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(args.base_renderer / f['path'], target)
+            if args.gfxstream_dylib and f['path'] == 'lib64/libgfxstream_backend.dylib':
+                shutil.copy2(args.gfxstream_dylib, target)
+            else:
+                shutil.copy2(args.base_renderer / f['path'], target)
         shutil.copy2(library, stage / 'lib64/vulkan/libvulkan_kosmickrisp.dylib')
         (stage / 'lib64/vulkan/libkosmickrisp_icd.json').write_text(json.dumps({
             'file_format_version': '1.0.0',

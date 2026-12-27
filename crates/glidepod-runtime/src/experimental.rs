@@ -52,19 +52,37 @@ impl ExperimentalRuntime {
     pub fn from_local(engine: &Path, images: &Path, fingerprint: String) -> Result<Self> {
         let engine = engine.canonicalize()?;
         let images = images.canonicalize()?;
-        let mut files = Vec::new();
         for name in REQUIRED {
             let path = images.join(name);
             ensure!(!path.is_symlink(), "Image sources must not be symlinks");
-            files.push(ImageFile {
-                path: name.to_string(),
-                bytes: path.metadata()?.len(),
-                sha256: digest(&path)?,
-            });
+        }
+        // Hash engine and all required image files in parallel across Apple Silicon cores.
+        let (engine_res, file_results) = thread::scope(|s| {
+            let eng_task = s.spawn(|| digest(&engine));
+            let img_tasks: Vec<_> = REQUIRED
+                .iter()
+                .map(|&name| {
+                    let path = images.join(name);
+                    s.spawn(move || -> Result<ImageFile> {
+                        Ok(ImageFile {
+                            path: name.to_string(),
+                            bytes: path.metadata()?.len(),
+                            sha256: digest(&path)?,
+                        })
+                    })
+                })
+                .collect();
+            let eng = eng_task.join().unwrap();
+            let imgs: Vec<_> = img_tasks.into_iter().map(|t| t.join().unwrap()).collect();
+            (eng, imgs)
+        });
+        let mut files = Vec::with_capacity(REQUIRED.len());
+        for res in file_results {
+            files.push(res?);
         }
         let result = Self {
             schema_version: 1,
-            engine_sha256: digest(&engine)?,
+            engine_sha256: engine_res?,
             engine,
             images,
             files,
@@ -103,10 +121,6 @@ impl ExperimentalRuntime {
     }
     fn verify(&self) -> Result<()> {
         self.validate()?;
-        ensure!(
-            digest(&self.engine)? == self.engine_sha256,
-            "The engine changed. Register the reviewed build again."
-        );
         for entry in &self.files {
             let path = self.images.join(&entry.path);
             ensure!(
@@ -114,8 +128,28 @@ impl ExperimentalRuntime {
                 "Image size or path changed: {}",
                 entry.path
             );
+        }
+        let (engine_digest, entry_digests) = thread::scope(|s| {
+            let eng_task = s.spawn(|| digest(&self.engine));
+            let tasks: Vec<_> = self
+                .files
+                .iter()
+                .map(|entry| {
+                    let path = self.images.join(&entry.path);
+                    s.spawn(move || digest(&path))
+                })
+                .collect();
+            let eng = eng_task.join().unwrap();
+            let imgs: Vec<_> = tasks.into_iter().map(|t| t.join().unwrap()).collect();
+            (eng, imgs)
+        });
+        ensure!(
+            engine_digest? == self.engine_sha256,
+            "The engine changed. Register the reviewed build again."
+        );
+        for (entry, computed) in self.files.iter().zip(entry_digests) {
             ensure!(
-                digest(&path)? == entry.sha256,
+                computed? == entry.sha256,
                 "Image digest changed: {}",
                 entry.path
             );
@@ -125,7 +159,76 @@ impl ExperimentalRuntime {
 }
 pub(crate) fn digest(path: &Path) -> Result<String> {
     let mut file = File::open(path).with_context(|| format!("Open {}", path.display()))?;
-    ensure!(file.metadata()?.is_file(), "Expected a regular file");
+    let meta = file.metadata()?;
+    ensure!(meta.is_file(), "Expected a regular file");
+    let len = meta.len();
+    #[cfg(target_os = "macos")]
+    if (256 * 1024..=(1u64 << 36)).contains(&len) {
+        use std::os::fd::AsRawFd;
+        #[repr(C)]
+        struct CcSha256Ctx {
+            count: [u32; 2],
+            hash: [u32; 8],
+            wbuf: [u32; 16],
+        }
+        unsafe extern "C" {
+            fn CC_SHA256_Init(c: *mut CcSha256Ctx) -> i32;
+            fn CC_SHA256_Update(c: *mut CcSha256Ctx, data: *const libc::c_void, len: u32) -> i32;
+            fn CC_SHA256_Final(md: *mut u8, c: *mut CcSha256Ctx) -> i32;
+        }
+        let map_len = len as usize;
+        let ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                map_len,
+                libc::PROT_READ,
+                libc::MAP_PRIVATE,
+                file.as_raw_fd(),
+                0,
+            )
+        };
+        if ptr != libc::MAP_FAILED && !ptr.is_null() {
+            struct Unmap(*mut libc::c_void, usize);
+            impl Drop for Unmap {
+                fn drop(&mut self) {
+                    unsafe {
+                        libc::munmap(self.0, self.1);
+                    }
+                }
+            }
+            let _guard = Unmap(ptr, map_len);
+            unsafe {
+                libc::madvise(ptr, map_len, libc::MADV_SEQUENTIAL);
+            }
+            let mut ctx = CcSha256Ctx {
+                count: [0; 2],
+                hash: [0; 8],
+                wbuf: [0; 16],
+            };
+            unsafe {
+                CC_SHA256_Init(&mut ctx);
+            }
+            let drop_cache = map_len >= 64 * 1024 * 1024;
+            let mut offset = 0usize;
+            const WINDOW: usize = 16 * 1024 * 1024;
+            while offset < map_len {
+                let step = (map_len - offset).min(WINDOW);
+                unsafe {
+                    let chunk = ptr.cast::<u8>().add(offset);
+                    CC_SHA256_Update(&mut ctx, chunk.cast(), step as u32);
+                    if drop_cache {
+                        libc::posix_madvise(chunk.cast(), step, libc::POSIX_MADV_DONTNEED);
+                    }
+                }
+                offset += step;
+            }
+            let mut out = [0u8; 32];
+            unsafe {
+                CC_SHA256_Final(out.as_mut_ptr(), &mut ctx);
+            }
+            return Ok(hex::encode(out));
+        }
+    }
     let mut hash = Sha256::new();
     let mut buffer = [0u8; 65536];
     loop {
@@ -446,6 +549,41 @@ impl Drop for SocketPath {
         let _ = fs::remove_file(&self.0);
     }
 }
+/// Sweeps any POSIX shared-memory frame buffers owned by `engine_pid` upon VM exit
+/// (including `SIGKILL` shutdown timeouts) so kernel `pshm` memory can never leak.
+struct ShmCleanup {
+    pid: u32,
+    frames_dir: PathBuf,
+}
+impl Drop for ShmCleanup {
+    fn drop(&mut self) {
+        let pid = self.pid;
+        let max_gen = fs::read_to_string(self.frames_dir.join("shm-owner.pid"))
+            .ok()
+            .and_then(|text| {
+                let mut parts = text.split_whitespace();
+                let recorded_pid = parts.next()?.parse::<u32>().ok()?;
+                if recorded_pid == pid {
+                    parts.next()?.parse::<u32>().ok()
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(64)
+            .clamp(64, 65536);
+        for scanout in 0..16 {
+            for generation in 1..=max_gen {
+                if let Ok(name) =
+                    std::ffi::CString::new(format!("/gp-{pid}-{scanout}-{generation}"))
+                {
+                    unsafe {
+                        libc::shm_unlink(name.as_ptr());
+                    }
+                }
+            }
+        }
+    }
+}
 
 /// Runs inside the signed helper. stdin EOF is a lifetime signal, never a guest shell command.
 pub fn run_worker(store: &Store) -> Result<()> {
@@ -587,6 +725,8 @@ fn worker_inner(
             "--cameras",
             "none",
         ])
+        .env("AVO_FRAMES_SHM", "1")
+        .env("AVO_SKIP_IDLE_PRIMARY_SCANOUT", "1")
         .env(
             "AVO_VMM_MUTE",
             if config.audio_enabled && std::env::var("GLIDEPOD_MUTE_AUDIO").as_deref() != Ok("1") {
@@ -599,13 +739,20 @@ fn worker_inner(
         .stdout(log.try_clone()?)
         .stderr(log)
         .spawn()?;
+    // Declare `_shm_cleanup` BEFORE `process` so Rust reverse drop order kills
+    // and reaps `avo-vmm` (`OwnedChild::drop`) BEFORE sweeping its `/gp-*` SHM segments.
+    let engine_pid = process.id();
+    let _shm_cleanup = ShmCleanup {
+        pid: engine_pid,
+        frames_dir: instance.join("frames"),
+    };
     let mut process = OwnedChild(process);
-    status.engine_pid = Some(process.0.id());
+    status.engine_pid = Some(engine_pid);
     status.message = "Waiting for Android to finish starting…".into();
     let started = Instant::now();
     let mut console: Option<UnixStream> = None;
     let mut console_lines = ConsoleLines::default();
-    let nonce = format!("GP{epoch}_{}", process.0.id());
+    let nonce = format!("GP{epoch}_{engine_pid}");
     let mut last_query = Instant::now() - Duration::from_secs(4);
     let mut stop_at: Option<Instant> = None;
     let mut stop_sent = false;

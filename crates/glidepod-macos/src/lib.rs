@@ -9,6 +9,7 @@ pub mod location;
 pub mod network;
 pub mod notifications;
 pub mod process_usage;
+pub mod surface_layer;
 pub mod tray;
 use serde::{Deserialize, Serialize};
 use std::process::Command;

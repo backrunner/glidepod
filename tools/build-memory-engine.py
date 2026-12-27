@@ -18,12 +18,15 @@ def main():
     parser.add_argument('--data-dir', type=Path, help='Register after building; the selected runtime must be stopped')
     parser.add_argument('--host-services', action='store_true', help='Also build GNSS validation and the vmnet bridge backend')
     parser.add_argument('--gles-metal', action='store_true', help='Build the ES 3.0 host GLES experiment; requires the separately built ANGLE Metal libraries at launch')
+    parser.add_argument('--no-max-perf', action='store_true', help='Omit the Stage-2 hugepage, async virtio-blk, EVENT_IDX and off-thread GPU readback patch')
     args = parser.parse_args()
     lock = json.loads((ROOT / 'engine/upstream-lock.json').read_text())
     base = ROOT / '.cache/upstream/avo'
     patches = [ROOT / 'engine/patches/avo-adaptive-memory.patch']
     if args.host_services:
         patches.append(ROOT / 'engine/patches/avo-host-services.patch')
+    if not args.no_max_perf:
+        patches.append(ROOT / 'engine/patches/avo-max-performance.patch')
     if args.gles_metal:
         patches.append(ROOT / 'engine/patches/avo-direct-gles-metal-probe.patch')
     # Preserve binaries referenced by existing stores when the patch changes.
@@ -51,7 +54,9 @@ def main():
         run('git', '-C', source, 'apply', '--cached', combined, env=env)
         run('git', '-C', source, 'diff', '--exit-code', env=env)
         assert not run('git', '-C', source, 'ls-files', '--others', '--exclude-standard', capture_output=True, text=True, env=env).stdout.strip(), 'Unexpected engine source files; inspect before building'
-    run('cargo', 'build', '--release', '--locked', '--manifest-path', source / 'engine/hvf/Cargo.toml', '-p', 'avo-vmm')
+    build_env = dict(os.environ)
+    build_env['RUSTFLAGS'] = (build_env.get('RUSTFLAGS', '') + ' -C target-cpu=native').strip()
+    run('cargo', 'build', '--release', '--locked', '--manifest-path', source / 'engine/hvf/Cargo.toml', '-p', 'avo-vmm', env=build_env)
     engine = source / 'engine/hvf/target/release/avo-vmm'
     run('codesign', '--force', '--sign', '-', '--entitlements', ROOT / 'macos/packaging/hypervisor.entitlements', engine)
     provenance = {'engine': str(engine), 'base_revision': lock['revision'], 'patch_sha256': patch_hash, 'patches': [{'path': str(p.relative_to(ROOT)), 'sha256': hashlib.sha256(p.read_bytes()).hexdigest()} for p in patches], 'sha256': hashlib.sha256(engine.read_bytes()).hexdigest()}

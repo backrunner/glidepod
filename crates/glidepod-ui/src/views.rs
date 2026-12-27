@@ -729,7 +729,19 @@ impl Center {
                         }))
                 }),
         );
-        let memory = segmented(self.dark).children([2048, 4096, 6144, 8192].into_iter().map(|m| {
+        let max_manual_mib = ((self.host.memory_mib * 3 / 4) as u32).clamp(8192, 32768);
+        let mut memory_choices: Vec<u32> = [2048, 4096, 6144, 8192, 12288, 16384, 24576, 32768]
+            .into_iter()
+            .filter(|&m| m <= max_manual_mib)
+            .collect();
+        if (2048..=32768).contains(&settings.memory_mib)
+            && settings.memory_mib.is_multiple_of(1024)
+            && !memory_choices.contains(&settings.memory_mib)
+        {
+            memory_choices.push(settings.memory_mib);
+            memory_choices.sort_unstable();
+        }
+        let memory = segmented(self.dark).children(memory_choices.into_iter().map(|m| {
             Button::new(("memory", m as usize))
                 .label(format!("{} GB", m / 1024))
                 .small()
@@ -763,7 +775,16 @@ impl Center {
                     })),
             )
             .child(memory);
-        let cpus = segmented(self.dark).children([2, 4, 6, 8].into_iter().map(|n| {
+        let max_ui_cpus = self.host.logical_cpus.clamp(8, 32);
+        let mut cpu_choices: Vec<u16> = [2, 4, 6, 8, 12, 16, 24, 32]
+            .into_iter()
+            .filter(|&n| n <= max_ui_cpus)
+            .collect();
+        if (1..=32).contains(&settings.vcpus) && !cpu_choices.contains(&settings.vcpus) {
+            cpu_choices.push(settings.vcpus);
+            cpu_choices.sort_unstable();
+        }
+        let cpus = segmented(self.dark).children(cpu_choices.into_iter().map(|n| {
             Button::new(("cpus", n as usize))
                 .label(n.to_string())
                 .small()

@@ -8,14 +8,21 @@ use base64::Engine;
 use fs2::FileExt as LockExt;
 use serde::Serialize;
 use std::{
+    ffi::CString,
     fs::{self, File, OpenOptions},
     io::{BufRead, BufReader, Read, Write},
-    os::unix::{
-        fs::{FileExt, MetadataExt, OpenOptionsExt},
-        net::UnixStream,
+    os::{
+        fd::{AsRawFd, FromRawFd},
+        unix::{
+            fs::{MetadataExt, OpenOptionsExt},
+            net::UnixStream,
+        },
     },
-    path::PathBuf,
-    sync::{Mutex, atomic::AtomicBool},
+    path::{Path, PathBuf},
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering, compiler_fence, fence},
+    },
     time::{Duration, Instant},
 };
 
@@ -55,12 +62,151 @@ pub struct AppWindow {
     _slot: File,
     _package: File,
     _activity: File,
-    source: Mutex<Option<FrameSource>>,
+    source: Mutex<Option<MappedSource>>,
     pub(crate) input_open: AtomicBool,
 }
-struct FrameSource {
-    file: File,
+enum SourceBacking {
+    File(File),
+    Shm { c_name: CString },
+}
+struct MappedSource {
+    backing: SourceBacking,
+    ptr: *const u8,
+    len: usize,
     generation: u32,
+    delivered_any: bool,
+}
+// SAFETY: `MappedSource` owns a read-only `MAP_SHARED` virtual range (`PROT_READ`) and
+// serializes lifecycle transitions under `AppWindow::source`'s `Mutex`.
+unsafe impl Send for MappedSource {}
+
+impl MappedSource {
+    fn from_file(file: File, generation: u32) -> Result<Self> {
+        let len_u64 = file.metadata()?.len();
+        ensure!(
+            (64..=256 * 1024 * 1024).contains(&len_u64),
+            "Invalid frame mapping size"
+        );
+        let len = len_u64 as usize;
+        let map = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                len,
+                libc::PROT_READ,
+                libc::MAP_SHARED,
+                file.as_raw_fd(),
+                0,
+            )
+        };
+        ensure!(
+            map != libc::MAP_FAILED && !map.is_null(),
+            "Could not mmap frame buffer: {}",
+            std::io::Error::last_os_error()
+        );
+        Ok(Self {
+            backing: SourceBacking::File(file),
+            ptr: map.cast::<u8>(),
+            len,
+            generation,
+            delivered_any: false,
+        })
+    }
+
+    fn from_shm(raw_name: &str, generation: u32) -> Result<Self> {
+        ensure!(
+            raw_name.starts_with("/gp-")
+                && raw_name.len() <= 30
+                && !raw_name[1..].contains('/')
+                && raw_name
+                    .bytes()
+                    .skip(1)
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'),
+            "Invalid shared memory frame name"
+        );
+        let c_name = CString::new(raw_name)?;
+        let fd = unsafe { libc::shm_open(c_name.as_ptr(), libc::O_RDONLY) };
+        ensure!(
+            fd >= 0,
+            "Could not open shared frame memory: {}",
+            std::io::Error::last_os_error()
+        );
+        // Wrap immediately so every early-return path closes the descriptor.
+        let file = unsafe { File::from_raw_fd(fd) };
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        ensure!(
+            unsafe { libc::fstat(file.as_raw_fd(), &mut st) } == 0,
+            "Could not stat shared frame memory: {}",
+            std::io::Error::last_os_error()
+        );
+        ensure!(
+            st.st_uid == unsafe { libc::geteuid() } && (st.st_mode & 0o077) == 0,
+            "Shared frame memory failed ownership or mode validation"
+        );
+        ensure!(
+            (64..=256 * 1024 * 1024).contains(&st.st_size),
+            "Invalid shared frame memory size"
+        );
+        let len = st.st_size as usize;
+        let map = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                len,
+                libc::PROT_READ,
+                libc::MAP_SHARED,
+                file.as_raw_fd(),
+                0,
+            )
+        };
+        ensure!(
+            map != libc::MAP_FAILED && !map.is_null(),
+            "Could not mmap shared frame memory: {}",
+            std::io::Error::last_os_error()
+        );
+        drop(file);
+        Ok(Self {
+            backing: SourceBacking::Shm { c_name },
+            ptr: map.cast::<u8>(),
+            len,
+            generation,
+            delivered_any: false,
+        })
+    }
+
+    fn open_target(target: &str, generation: u32, frames_dir: &Path) -> Result<Self> {
+        if let Some(raw_name) = target.strip_prefix("shm:") {
+            Self::from_shm(raw_name, generation)
+        } else {
+            let path = PathBuf::from(target).canonicalize()?;
+            ensure!(
+                path.starts_with(frames_dir.canonicalize()?),
+                "Frame path outside owned instance"
+            );
+            Self::from_file(File::open(path)?, generation)
+        }
+    }
+
+    fn is_unlinked(&self) -> bool {
+        match &self.backing {
+            SourceBacking::File(file) => file.metadata().map(|m| m.nlink() == 0).unwrap_or(true),
+            SourceBacking::Shm { c_name } => {
+                let fd = unsafe { libc::shm_open(c_name.as_ptr(), libc::O_RDONLY) };
+                if fd < 0 {
+                    true
+                } else {
+                    unsafe { libc::close(fd) };
+                    false
+                }
+            }
+        }
+    }
+}
+
+impl Drop for MappedSource {
+    fn drop(&mut self) {
+        unsafe {
+            libc::munmap(self.ptr.cast_mut().cast(), self.len);
+        }
+    }
 }
 /// Bounded, persistent notifications; pixels still come from the latest shared frame.
 pub struct FrameNotifications {
@@ -128,14 +274,69 @@ pub struct Frame {
     pub pixels: Vec<u8>,
     pub format: PixelFormat,
 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DirectFrameMeta {
+    pub width: u32,
+    pub height: u32,
+    pub sequence: u64,
+}
 /// Convert between packed RGBA and BGRA, preserving green and alpha.
 pub fn swap_red_blue(pixels: &mut [u8]) {
-    for pixel in pixels.as_chunks_mut::<4>().0 {
-        // Whole-word operations vectorize without overlapping byte stores. Use
-        // explicit byte order so the same lane permutation also works on big endian.
-        let word = u32::from_le_bytes(*pixel);
-        *pixel =
-            ((word & 0xff00ff00) | ((word & 0xff) << 16) | ((word >> 16) & 0xff)).to_le_bytes();
+    let len = pixels.len() & !3;
+    if len == 0 {
+        return;
+    }
+    unsafe {
+        copy_raw_pixels(pixels.as_ptr(), pixels.as_mut_ptr(), len, true);
+    }
+}
+
+/// Copy `byte_len` (multiple of 4) pixels from `src` (which may live in cross-process `MAP_SHARED`
+/// memory) into `dst`, optionally swizzling R and B in a single pass with ARM64 NEON `TBL`.
+///
+/// # Safety
+/// `src` must be valid for `byte_len` byte reads and `dst` for `byte_len` byte writes.
+/// `src` and `dst` must either be identical (`in-place`) or non-overlapping.
+#[inline]
+unsafe fn copy_raw_pixels(src: *const u8, dst: *mut u8, byte_len: usize, swizzle: bool) {
+    if !swizzle {
+        if src != dst {
+            unsafe {
+                std::ptr::copy_nonoverlapping(src, dst, byte_len);
+            }
+        }
+        return;
+    }
+    let mut i = 0usize;
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        use core::arch::aarch64::{vld1q_u8, vqtbl1q_u8, vst1q_u8};
+        let perm_bytes: [u8; 16] = [2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15];
+        let perm = vld1q_u8(perm_bytes.as_ptr());
+        while i + 64 <= byte_len {
+            let v0 = vld1q_u8(src.add(i));
+            let v1 = vld1q_u8(src.add(i + 16));
+            let v2 = vld1q_u8(src.add(i + 32));
+            let v3 = vld1q_u8(src.add(i + 48));
+            vst1q_u8(dst.add(i), vqtbl1q_u8(v0, perm));
+            vst1q_u8(dst.add(i + 16), vqtbl1q_u8(v1, perm));
+            vst1q_u8(dst.add(i + 32), vqtbl1q_u8(v2, perm));
+            vst1q_u8(dst.add(i + 48), vqtbl1q_u8(v3, perm));
+            i += 64;
+        }
+        while i + 16 <= byte_len {
+            let v = vld1q_u8(src.add(i));
+            vst1q_u8(dst.add(i), vqtbl1q_u8(v, perm));
+            i += 16;
+        }
+    }
+    while i + 4 <= byte_len {
+        unsafe {
+            let word = std::ptr::read_unaligned(src.add(i).cast::<u32>()).to_le();
+            let swapped = (word & 0xff00ff00) | ((word & 0xff) << 16) | ((word >> 16) & 0xff);
+            std::ptr::write_unaligned(dst.add(i).cast::<u32>(), swapped.to_le());
+        }
+        i += 4;
     }
 }
 impl Guest {
@@ -446,7 +647,35 @@ impl AppWindow {
             scanout: self.info.scanout,
         })
     }
-    /// Read directly in the consumer's format. GPUI needs BGRA; captures need RGBA.
+    fn connect_source(&self) -> Result<MappedSource> {
+        let mut socket = UnixStream::connect(&self.guest.endpoints.control)?;
+        socket.set_read_timeout(Some(Duration::from_secs(2)))?;
+        writeln!(socket, "subscribe")?;
+        let mut reader = BufReader::new(socket);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let mut line = String::new();
+            reader.by_ref().take(8193).read_line(&mut line)?;
+            ensure!(
+                !line.is_empty() && line.len() <= 8192 && Instant::now() < deadline,
+                "No app display frames available"
+            );
+            let fields = line.trim_end().splitn(8, ' ').collect::<Vec<_>>();
+            if fields.len() == 8
+                && fields[0] == "frames"
+                && fields[1].parse::<u32>()? == self.info.scanout
+            {
+                let generation = fields[2].parse::<u32>()?;
+                return MappedSource::open_target(
+                    fields[7],
+                    generation,
+                    &self.guest.endpoints.frames,
+                );
+            }
+        }
+    }
+
+    /// Read directly in the consumer's format. GPUI/IOSurface needs BGRA; captures need RGBA.
     /// Conversion runs on the caller's frame worker, never on the UI thread.
     pub fn frame_in_format(
         &self,
@@ -454,51 +683,126 @@ impl AppWindow {
         format: PixelFormat,
     ) -> Result<Option<Frame>> {
         self.guest.verify_epoch()?;
-        let mut source = self
+        let mut guard = self
             .source
             .lock()
             .map_err(|_| anyhow::anyhow!("Frame reader failed"))?;
-        // A new layout unlinks the previous generation. Re-subscribe instead of
-        // keeping an open descriptor to an indefinitely frozen old frame.
-        if source
-            .as_ref()
-            .is_some_and(|s| s.file.metadata().map(|m| m.nlink() == 0).unwrap_or(true))
-        {
-            *source = None;
+        if guard.is_none() {
+            *guard = Some(self.connect_source()?);
         }
-        if source.is_none() {
-            let mut socket = UnixStream::connect(&self.guest.endpoints.control)?;
-            socket.set_read_timeout(Some(Duration::from_secs(2)))?;
-            writeln!(socket, "subscribe")?;
-            let mut reader = BufReader::new(socket);
-            let deadline = Instant::now() + Duration::from_secs(3);
-            loop {
-                let mut line = String::new();
-                reader.by_ref().take(8193).read_line(&mut line)?;
-                ensure!(
-                    !line.is_empty() && line.len() <= 8192 && Instant::now() < deadline,
-                    "No app display frames available"
-                );
-                let fields = line.trim_end().splitn(8, ' ').collect::<Vec<_>>();
-                if fields.len() == 8
-                    && fields[0] == "frames"
-                    && fields[1].parse::<u32>()? == self.info.scanout
-                {
-                    let path = PathBuf::from(fields[7]).canonicalize()?;
-                    ensure!(
-                        path.starts_with(self.guest.endpoints.frames.canonicalize()?),
-                        "Frame path outside owned instance"
+        let first_try = {
+            let src = guard.as_ref().unwrap();
+            let effective_last = if src.delivered_any { last_sequence } else { 0 };
+            read_mapped_frame(src.ptr, src.len, src.generation, effective_last, format)
+        };
+        match first_try {
+            Ok(Some(frame)) => {
+                guard.as_mut().unwrap().delivered_any = true;
+                Ok(Some(frame))
+            }
+            Ok(None) => {
+                // Only probe liveness on the idle/no-new-frame path so steady-state
+                // 120 Hz frame reads perform zero syscalls.
+                if guard.as_ref().unwrap().is_unlinked() {
+                    let prev_src = guard.take().unwrap();
+                    let old_gen = prev_src.generation;
+                    let old_delivered = prev_src.delivered_any;
+                    drop(prev_src);
+                    let mut next = self.connect_source()?;
+                    if next.generation == old_gen {
+                        next.delivered_any = old_delivered;
+                    }
+                    let effective_last = if next.delivered_any { last_sequence } else { 0 };
+                    let res = read_mapped_frame(
+                        next.ptr,
+                        next.len,
+                        next.generation,
+                        effective_last,
+                        format,
                     );
-                    *source = Some(FrameSource {
-                        file: File::open(path)?,
-                        generation: fields[2].parse()?,
-                    });
-                    break;
+                    if matches!(res, Ok(Some(_))) {
+                        next.delivered_any = true;
+                    }
+                    *guard = Some(next);
+                    res
+                } else {
+                    Ok(None)
                 }
             }
+            Err(err) => {
+                *guard = None;
+                Err(err)
+            }
         }
-        let source = source.as_ref().unwrap();
-        read_frame(&source.file, source.generation, last_sequence, format)
+    }
+
+    /// Zero-allocation BGRA read path that copies directly from the persistent shared-memory
+    /// mapping into a caller-supplied destination (such as a locked `IOSurface`) before
+    /// verifying the seqlock trailer.
+    pub fn read_bgra_with<T, F>(
+        &self,
+        last_sequence: u64,
+        mut write_fn: F,
+    ) -> Result<Option<(DirectFrameMeta, T)>>
+    where
+        F: FnMut(u32, u32, &dyn Fn(*mut u8, usize)) -> Result<T>,
+    {
+        self.guest.verify_epoch()?;
+        let mut guard = self
+            .source
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Frame reader failed"))?;
+        if guard.is_none() {
+            *guard = Some(self.connect_source()?);
+        }
+        let first_try = {
+            let src = guard.as_ref().unwrap();
+            let effective_last = if src.delivered_any { last_sequence } else { 0 };
+            read_mapped_bgra_into(
+                src.ptr,
+                src.len,
+                src.generation,
+                effective_last,
+                &mut write_fn,
+            )
+        };
+        match first_try {
+            Ok(Some(out)) => {
+                guard.as_mut().unwrap().delivered_any = true;
+                Ok(Some(out))
+            }
+            Ok(None) => {
+                if guard.as_ref().unwrap().is_unlinked() {
+                    let prev_src = guard.take().unwrap();
+                    let old_gen = prev_src.generation;
+                    let old_delivered = prev_src.delivered_any;
+                    drop(prev_src);
+                    let mut next = self.connect_source()?;
+                    if next.generation == old_gen {
+                        next.delivered_any = old_delivered;
+                    }
+                    let effective_last = if next.delivered_any { last_sequence } else { 0 };
+                    let res = read_mapped_bgra_into(
+                        next.ptr,
+                        next.len,
+                        next.generation,
+                        effective_last,
+                        &mut write_fn,
+                    );
+                    if matches!(res, Ok(Some(_))) {
+                        next.delivered_any = true;
+                    }
+                    *guard = Some(next);
+                    res
+                } else {
+                    Ok(None)
+                }
+            }
+            Err(err) => {
+                *guard = None;
+                Err(err)
+            }
+        }
     }
 }
 impl Drop for AppWindow {
@@ -518,15 +822,44 @@ impl Drop for AppWindow {
         let _ = control(&self.guest, &format!("display {} off", self.info.scanout));
     }
 }
-fn read_frame(
-    file: &File,
+struct ValidatedHeader {
+    raw: [u8; 64],
+    width: u32,
+    height: u32,
+    stride: usize,
+    input_format: PixelFormat,
+    slot_offset: usize,
+    sequence: u64,
+}
+
+#[inline]
+fn read_volatile_header(base: *const u8) -> [u8; 64] {
+    let mut out = [0u8; 64];
+    let src_words = base.cast::<u64>();
+    let dst_words = out.as_mut_ptr().cast::<u64>();
+    for i in 0..8 {
+        unsafe {
+            let w = std::ptr::read_volatile(src_words.add(i));
+            std::ptr::write_unaligned(dst_words.add(i), w);
+        }
+    }
+    out
+}
+
+#[inline]
+fn parse_mapped_header(
+    base: *const u8,
+    map_len: usize,
     generation: u32,
     previous: u64,
-    output_format: PixelFormat,
-) -> Result<Option<Frame>> {
-    let mut header = [0u8; 64];
-    file.read_exact_at(&mut header, 0)?;
-    let word = |at| u32::from_le_bytes(header[at..at + 4].try_into().unwrap());
+) -> Result<Option<ValidatedHeader>> {
+    ensure!(map_len >= 64, "Truncated frame header");
+    let header = read_volatile_header(base);
+    // Ensure subsequent pixel loads observe writes published before `sequence`.
+    fence(Ordering::Acquire);
+    compiler_fence(Ordering::Acquire);
+
+    let word = |at: usize| u32::from_le_bytes(header[at..at + 4].try_into().unwrap());
     let sequence = u64::from_le_bytes(header[48..56].try_into().unwrap());
     ensure!(
         &header[..4] == b"AVOF" && word(4) == 1 && word(8) == generation,
@@ -556,34 +889,143 @@ fn read_frame(
             && index < 3,
         "Invalid frame layout"
     );
-    if sequence == 0 || sequence == previous || index as u64 != sequence % 3 {
+    if sequence == 0 || sequence == previous || u64::from(index) != sequence % 3 {
         return Ok(None);
     }
-    let mut pixels = vec![0; (stride * height) as usize];
-    file.read_exact_at(
-        &mut pixels,
-        u64::from(offset) + u64::from(index) * u64::from(size),
-    )?;
-    let mut after = [0u8; 64];
-    file.read_exact_at(&mut after, 0)?;
-    if after != header {
-        return Ok(None);
-    }
+    let byte_len = (stride as usize) * (height as usize);
+    let slot_offset = (offset as usize)
+        .checked_add((index as usize).saturating_mul(size as usize))
+        .context("Frame offset overflow")?;
+    let slot_end = slot_offset
+        .checked_add(byte_len)
+        .context("Frame slot end overflow")?;
+    ensure!(slot_end <= map_len, "Truncated frame slot");
     let input_format = if format == 0 {
         PixelFormat::Bgra
     } else {
         PixelFormat::Rgba
     };
-    if input_format != output_format {
-        swap_red_blue(&mut pixels);
-    }
-    Ok(Some(Frame {
+    Ok(Some(ValidatedHeader {
+        raw: header,
         width,
         height,
+        stride: stride as usize,
+        input_format,
+        slot_offset,
         sequence,
+    }))
+}
+
+#[inline]
+fn verify_seqlock_trailer(base: *const u8, expected: &[u8; 64]) -> bool {
+    // Prevent ARM64 from hoisting the post-read header check ahead of pixel loads.
+    compiler_fence(Ordering::Acquire);
+    fence(Ordering::Acquire);
+    let after = read_volatile_header(base);
+    &after == expected
+}
+
+fn read_mapped_frame(
+    base: *const u8,
+    map_len: usize,
+    generation: u32,
+    previous: u64,
+    output_format: PixelFormat,
+) -> Result<Option<Frame>> {
+    let Some(hdr) = parse_mapped_header(base, map_len, generation, previous)? else {
+        return Ok(None);
+    };
+    let byte_len = hdr.stride * (hdr.height as usize);
+    let swizzle = hdr.input_format != output_format;
+    let mut pixels = Vec::with_capacity(byte_len);
+    unsafe {
+        copy_raw_pixels(
+            base.add(hdr.slot_offset),
+            pixels.as_mut_ptr(),
+            byte_len,
+            swizzle,
+        );
+        pixels.set_len(byte_len);
+    }
+    if !verify_seqlock_trailer(base, &hdr.raw) {
+        return Ok(None);
+    }
+    Ok(Some(Frame {
+        width: hdr.width,
+        height: hdr.height,
+        sequence: hdr.sequence,
         pixels,
         format: output_format,
     }))
+}
+
+fn read_mapped_bgra_into<T, F>(
+    base: *const u8,
+    map_len: usize,
+    generation: u32,
+    previous: u64,
+    write_fn: &mut F,
+) -> Result<Option<(DirectFrameMeta, T)>>
+where
+    F: FnMut(u32, u32, &dyn Fn(*mut u8, usize)) -> Result<T>,
+{
+    let Some(hdr) = parse_mapped_header(base, map_len, generation, previous)? else {
+        return Ok(None);
+    };
+    let swizzle = hdr.input_format != PixelFormat::Bgra;
+    let src_base = unsafe { base.add(hdr.slot_offset) };
+    let row_bytes = hdr.stride;
+    let rows = hdr.height as usize;
+    let out = write_fn(
+        hdr.width,
+        hdr.height,
+        &|dst_ptr: *mut u8, dst_stride: usize| {
+            if dst_stride == row_bytes {
+                unsafe {
+                    copy_raw_pixels(src_base, dst_ptr, row_bytes * rows, swizzle);
+                }
+            } else {
+                for y in 0..rows {
+                    unsafe {
+                        copy_raw_pixels(
+                            src_base.add(y * row_bytes),
+                            dst_ptr.add(y * dst_stride),
+                            row_bytes,
+                            swizzle,
+                        );
+                    }
+                }
+            }
+        },
+    )?;
+    if !verify_seqlock_trailer(base, &hdr.raw) {
+        return Ok(None);
+    }
+    Ok(Some((
+        DirectFrameMeta {
+            width: hdr.width,
+            height: hdr.height,
+            sequence: hdr.sequence,
+        },
+        out,
+    )))
+}
+
+#[cfg(test)]
+fn read_frame(
+    file: &File,
+    generation: u32,
+    previous: u64,
+    output_format: PixelFormat,
+) -> Result<Option<Frame>> {
+    let source = MappedSource::from_file(file.try_clone()?, generation)?;
+    read_mapped_frame(
+        source.ptr,
+        source.len,
+        source.generation,
+        previous,
+        output_format,
+    )
 }
 #[cfg(test)]
 mod tests {
@@ -671,6 +1113,7 @@ mod tests {
         }
     }
     fn frame_file(width: u32, height: u32, format: u32) -> File {
+        use std::os::unix::fs::FileExt;
         let file = tempfile::tempfile().unwrap();
         let size = width * height * 4;
         let mut header = [0u8; 64];
@@ -716,10 +1159,39 @@ mod tests {
                 assert_eq!(frame.format, format);
                 assert_eq!((frame.width, frame.height, frame.sequence), (2, 3, 1));
             }
+            // Verify zero-alloc strided BGRA copy (64-byte row stride like IOSurface).
+            let mapped = MappedSource::from_file(file.try_clone().unwrap(), 7).unwrap();
+            let mut strided = vec![0u8; 64 * 3];
+            let (meta, ()) = read_mapped_bgra_into(
+                mapped.ptr,
+                mapped.len,
+                mapped.generation,
+                0,
+                &mut |w, h, copy_fn| {
+                    assert_eq!((w, h), (2, 3));
+                    copy_fn(strided.as_mut_ptr(), 64);
+                    Ok(())
+                },
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!((meta.width, meta.height, meta.sequence), (2, 3, 1));
+            let expected_bgra = if source == 0 {
+                [11, 37, 203, 149]
+            } else {
+                [203, 37, 11, 149]
+            };
+            for row in 0..3 {
+                assert_eq!(&strided[row * 64..row * 64 + 8], &expected_bgra.repeat(2));
+            }
         }
+        // Reject untrusted or malformed shm names.
+        assert!(MappedSource::from_shm("/evil", 1).is_err());
+        assert!(MappedSource::from_shm("/gp-nested/bad", 1).is_err());
     }
     #[test]
     fn frame_reader_rejects_stale_invalid_and_truncated_slots() {
+        use std::os::unix::fs::FileExt;
         let file = frame_file(2, 3, 0);
         assert!(
             read_frame(&file, 7, 1, PixelFormat::Bgra)
@@ -744,14 +1216,16 @@ mod tests {
         use std::hint::black_box;
         for (width, height) in [(720, 1080), (1080, 1920), (2048, 2048)] {
             let file = frame_file(width, height, 0);
+            let mapped = MappedSource::from_file(file, 7).unwrap();
             let mut timings = [Vec::new(), Vec::new()];
             for iteration in 0..330 {
                 // Alternate which path runs first to limit cache/order bias.
                 for path in [iteration % 2, 1 - iteration % 2] {
                     let start = Instant::now();
-                    let mut frame = read_frame(
-                        &file,
-                        7,
+                    let mut frame = read_mapped_frame(
+                        mapped.ptr,
+                        mapped.len,
+                        mapped.generation,
                         0,
                         if path == 0 {
                             PixelFormat::Rgba
@@ -799,5 +1273,68 @@ mod tests {
         let mut f = tempfile::tempfile().unwrap();
         f.write_all(&[255; 64]).unwrap();
         assert!(read_frame(&f, 1, 0, PixelFormat::Rgba).is_err());
+    }
+
+    #[test]
+    fn new_generation_keeps_effective_last_zero_until_first_frame_is_delivered() {
+        use std::os::unix::fs::FileExt;
+        // Generation 7 starts with sequence == 0 (no frame published yet).
+        let file = frame_file(2, 2, 0);
+        file.write_all_at(&0u32.to_le_bytes(), 40).unwrap();
+        file.write_all_at(&0u64.to_le_bytes(), 48).unwrap();
+
+        let mut src = MappedSource::from_file(file.try_clone().unwrap(), 7).unwrap();
+        assert!(!src.delivered_any);
+
+        // Caller retains `last_sequence = 42` from an earlier generation.
+        let last_sequence = 42u64;
+        let effective_1 = if src.delivered_any { last_sequence } else { 0 };
+        assert!(
+            read_mapped_frame(
+                src.ptr,
+                src.len,
+                src.generation,
+                effective_1,
+                PixelFormat::Bgra
+            )
+            .unwrap()
+            .is_none()
+        );
+        // Because Ok(None) was returned, `delivered_any` remains false!
+        assert!(!src.delivered_any);
+
+        // Now generation 7 publishes sequence 42 (slot 42 % 3 == 0), matching old `last_sequence`.
+        let pixels = [9u8, 8, 7, 255].repeat(4);
+        file.write_all_at(&pixels, 4096).unwrap();
+        file.write_all_at(&0u32.to_le_bytes(), 40).unwrap();
+        file.write_all_at(&42u64.to_le_bytes(), 48).unwrap();
+
+        let effective_2 = if src.delivered_any { last_sequence } else { 0 };
+        let delivered = read_mapped_frame(
+            src.ptr,
+            src.len,
+            src.generation,
+            effective_2,
+            PixelFormat::Bgra,
+        )
+        .unwrap()
+        .expect("frame 42 on new generation must not be suppressed by old last_sequence");
+        src.delivered_any = true;
+        assert_eq!(delivered.sequence, 42);
+        assert_eq!(delivered.pixels, pixels);
+
+        // Once delivered_any is true, reading again with last_sequence == 42 returns None.
+        let effective_3 = if src.delivered_any { last_sequence } else { 0 };
+        assert!(
+            read_mapped_frame(
+                src.ptr,
+                src.len,
+                src.generation,
+                effective_3,
+                PixelFormat::Bgra
+            )
+            .unwrap()
+            .is_none()
+        );
     }
 }

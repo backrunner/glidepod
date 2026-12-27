@@ -88,9 +88,9 @@ impl Default for ProfileSettings {
 pub enum PolicyError {
     #[error("Root is available only in the Developer profile.")]
     PersonalRoot,
-    #[error("Memory must be between 2048 and 16384 MiB in 1024 MiB steps.")]
+    #[error("Memory must be between 2048 and 32768 MiB in 1024 MiB steps.")]
     Memory,
-    #[error("Virtual CPU count must be between 1 and 16.")]
+    #[error("Virtual CPU count must be between 1 and 32.")]
     Cpu,
     #[error("Display refresh rate must be 60, 90 or 120 Hz.")]
     RefreshRate,
@@ -104,10 +104,10 @@ impl ProfileSettings {
         if self.root_requested && profile != ProfileId::Developer {
             return Err(PolicyError::PersonalRoot);
         }
-        if !(2048..=16384).contains(&self.memory_mib) || !self.memory_mib.is_multiple_of(1024) {
+        if !(2048..=32768).contains(&self.memory_mib) || !self.memory_mib.is_multiple_of(1024) {
             return Err(PolicyError::Memory);
         }
-        if !(1..=16).contains(&self.vcpus) {
+        if !(1..=32).contains(&self.vcpus) {
             return Err(PolicyError::Cpu);
         }
         if ![60, 90, 120].contains(&self.refresh_rate_hz) {

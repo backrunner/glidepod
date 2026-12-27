@@ -26,21 +26,59 @@ def run(*args, cwd=ROOT, log=None):
     return r.stdout or ""
 
 
+def build_patched_gfxstream(base_gfxstream_repo: Path, expected_rev: str, patch: Path) -> Path:
+    patch_hash = sha(patch)[:12]
+    src = CACHE / f"upstream/gfxstream-max-perf-{patch_hash}"
+    if not src.exists():
+        run("git", "clone", "--shared", "--no-hardlinks", base_gfxstream_repo, src)
+    assert run("git", "rev-parse", "HEAD", cwd=src).strip() == expected_rev
+    diff = run("git", "diff", "HEAD", "--binary", cwd=src)
+    if not diff:
+        run("git", "apply", "--check", patch, cwd=src)
+        run("git", "apply", patch, cwd=src)
+        diff = run("git", "diff", "HEAD", "--binary", cwd=src)
+    assert diff == patch.read_text(), "gfxstream checkout contains changes beyond the reviewed patch"
+    assert not run("git", "ls-files", "--others", "--exclude-standard", cwd=src).strip(), "Untracked gfxstream files"
+    build = CACHE / f"gfxstream-max-perf-build-{patch_hash}"
+    run("cmake", "-S", src, "-B", build, "-G", "Ninja",
+        "-DBUILD_STANDALONE=ON", "-DDEPENDENCY_RESOLUTION=AOSP",
+        "-DCMAKE_BUILD_TYPE=Release", "-DCMAKE_OSX_ARCHITECTURES=arm64",
+        "-DCMAKE_OSX_DEPLOYMENT_TARGET=15.0",
+        "-DCMAKE_C_FLAGS=-O3 -mcpu=native -flto=thin",
+        "-DCMAKE_CXX_FLAGS=-O3 -mcpu=native -flto=thin -Wno-error=deprecated-declarations",
+        cwd=src)
+    run("cmake", "--build", build, "--target", "gfxstream_backend", "--parallel", "12", cwd=src)
+    dylib = build / "libgfxstream_backend.dylib"
+    run("strip", "-x", dylib)
+    run("codesign", "--force", "--sign", "-", dylib)
+    run("codesign", "--verify", "--strict", dylib)
+    return dylib
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--base-renderer", type=Path, default=CACHE / "upstream/avo/build/gfxstream")
+    parser.add_argument("--gfxstream-source", type=Path, default=CACHE / "upstream/avo/build/gfxstream-src/gfxstream")
+    parser.add_argument("--max-perf", action="store_true",
+                        help="Build native LTO MoltenVK and off-thread readback/NEON gfxstream into a separate cached renderer")
     args = parser.parse_args()
     lock = json.loads(LOCK.read_text())
     mvk = lock["moltenvk"]
     patch = ROOT / mvk["patch"]
+    gfx_patch = ROOT / "engine/patches/gfxstream-max-performance.patch"
     assert sha(patch) == mvk["patch_sha256"], "Patch differs from lock"
     for f in lock["base_renderer"]["files"]:
         assert sha(args.base_renderer / f["path"]) == f["sha256"], f"Unreviewed base renderer: {f['path']}"
-    identity = sha(LOCK)[:16]
+    identity = (
+        hashlib.sha256(LOCK.read_bytes() + gfx_patch.read_bytes() + b"max-perf-v1").hexdigest()[:16]
+        if args.max_perf else sha(LOCK)[:16]
+    )
     output = CACHE / "metal-renderer" / identity
     if output.exists():
         record = json.loads((output / "build.json").read_text())
         assert record["lock_sha256"] == sha(LOCK)
+        if args.max_perf:
+            assert record.get("gfxstream_patch_sha256") == sha(gfx_patch)
         for name, digest in record["files"].items():
             assert sha(output / name) == digest, f"Changed cached renderer: {name}"
         print(output)
@@ -70,25 +108,40 @@ def main():
         assert hashlib.sha256(data).hexdigest() == lock["cpm"]["sha256"]
         cpm.write_bytes(data)
     assert sha(cpm) == lock["cpm"]["sha256"], "Changed CPM build input"
-    evidence = ROOT / "evidence/g5/build"
+    evidence = (CACHE / f"metal-renderer-logs/{identity}") if args.max_perf else (ROOT / "evidence/g5/build")
     evidence.mkdir(parents=True, exist_ok=True)
-    build = CACHE / "moltenvk-gles3-v142-build"
+    build = CACHE / ("moltenvk-gles3-v142-maxperf-build" if args.max_perf else "moltenvk-gles3-v142-build")
+    cmake_extra = (
+        ["-DCMAKE_C_FLAGS=-O3 -mcpu=native -flto=thin",
+         "-DCMAKE_CXX_FLAGS=-O3 -mcpu=native -flto=thin",
+         "-DCMAKE_OBJCXX_FLAGS=-O3 -mcpu=native -flto=thin"]
+        if args.max_perf else []
+    )
     with (evidence / "configure.log").open("w") as log:
         run("cmake", "-S", source, "-B", build, "-G", "Ninja", "-DCMAKE_BUILD_TYPE=Release",
             "-DCMAKE_OSX_ARCHITECTURES=arm64", "-DCMAKE_OSX_DEPLOYMENT_TARGET=15.0",
             "-DMVK_USE_METAL_PRIVATE_API=ON", "-DMVK_EXCLUDE_SPIRV_TOOLS=ON",
-            f"-DCPM_SOURCE_CACHE={cpm_cache}", cwd=source, log=log)
+            f"-DCPM_SOURCE_CACHE={cpm_cache}", *cmake_extra, cwd=source, log=log)
     with (evidence / "compile.log").open("w") as log:
-        run("cmake", "--build", build, "--parallel", "10", cwd=source, log=log)
+        run("cmake", "--build", build, "--parallel", "12", cwd=source, log=log)
+    patched_gfxstream = (
+        build_patched_gfxstream(args.gfxstream_source, lock["base_renderer"]["gfxstream_revision"], gfx_patch)
+        if args.max_perf else None
+    )
     output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="renderer-stage-", dir=output.parent) as directory:
         stage = Path(directory) / "renderer"
         for f in lock["base_renderer"]["files"]:
             target = stage / f["path"]
             target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(args.base_renderer / f["path"], target)
+            if patched_gfxstream and f["path"] == "lib64/libgfxstream_backend.dylib":
+                shutil.copy2(patched_gfxstream, target)
+            else:
+                shutil.copy2(args.base_renderer / f["path"], target)
         library = stage / "lib64/vulkan/libMoltenVK.dylib"
         shutil.copy2(build / "MoltenVK/libMoltenVK.1.4.2.dylib", library)
+        if args.max_perf:
+            run("strip", "-x", library)
         run("codesign", "--force", "--sign", "-", library)
         run("codesign", "--verify", "--strict", library)
         shutil.copytree(args.base_renderer / "licenses", stage / "licenses")
@@ -104,13 +157,18 @@ def main():
             "Pkg.Desc=GlidePod experimental gfxstream and MoltenVK renderer\n"
             f"Pkg.Revision=glidepod.gles3.{identity}\n"
             f"MoltenVK.Commit={mvk['revision']}\nMoltenVK.PrivateAPI=true\n"
-            f"MoltenVK.PatchSHA256={mvk['patch_sha256']}\n")
+            f"MoltenVK.PatchSHA256={mvk['patch_sha256']}\n"
+            + (f"Gfxstream.MaxPerfPatchSHA256={sha(gfx_patch)}\n" if args.max_perf else ""))
         record = {"lock_sha256": sha(LOCK), "lock": lock,
+                  "max_perf": args.max_perf,
+                  **({"gfxstream_patch": str(gfx_patch.relative_to(ROOT)),
+                      "gfxstream_patch_sha256": sha(gfx_patch)} if args.max_perf else {}),
                   "toolchain": run("xcodebuild", "-version").strip(),
                   "files": {str(p.relative_to(stage)): sha(p) for p in sorted(stage.rglob("*")) if p.is_file()}}
         (stage / "build.json").write_text(json.dumps(record, indent=2) + "\n")
         stage.rename(output)
-    shutil.copy2(output / "build.json", evidence / "provenance.json")
+    if not args.max_perf:
+        shutil.copy2(output / "build.json", evidence / "provenance.json")
     print(output)
 
 

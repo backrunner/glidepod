@@ -1,0 +1,3779 @@
+diff --git a/engine/hvf/Cargo.toml b/engine/hvf/Cargo.toml
+index 5b4270b..a7b2467 100644
+--- a/engine/hvf/Cargo.toml
++++ b/engine/hvf/Cargo.toml
+@@ -9,3 +9,10 @@ version = "0.1.0"
+ edition = "2024"
+ license = "BSD-3-Clause"
+ publish = false
++
++[profile.release]
++opt-level = 3
++lto = "fat"
++codegen-units = 1
++panic = "abort"
++strip = "symbols"
+diff --git a/engine/hvf/hvf/src/lib.rs b/engine/hvf/hvf/src/lib.rs
+index 8933c2f..a713409 100644
+--- a/engine/hvf/hvf/src/lib.rs
++++ b/engine/hvf/hvf/src/lib.rs
+@@ -111,15 +111,13 @@ impl Vm {
+         Ok(bits)
+     }
+ 
+-    /// Maps host memory into the guest. `region` must outlive the mapping.
++    /// Maps host memory into the guest as a single contiguous region so Apple
++    /// Silicon Stage-2 page tables can use 32 MiB L2 hugepage block entries.
++    /// `region` must outlive the mapping.
+     pub fn map(&self, region: &GuestRegion, protection: Protection) -> Result<()> {
+-        for offset in (0..region.len()).step_by(RECLAIM_BLOCK) {
+-            check("hv_vm_map", unsafe {
+-                sys::hv_vm_map(region.as_ptr().add(offset).cast(), region.guest_address() + offset as u64,
+-                    (region.len() - offset).min(RECLAIM_BLOCK), protection.flags())
+-            })?;
+-        }
+-        Ok(())
++        check("hv_vm_map", unsafe {
++            sys::hv_vm_map(region.as_ptr().cast(), region.guest_address(), region.len(), protection.flags())
++        })
+     }
+ 
+     pub fn unmap(&self, guest_address: u64, len: usize) -> Result<()> {
+diff --git a/engine/hvf/hvf/src/memory.rs b/engine/hvf/hvf/src/memory.rs
+index e7a7f3f..a0619f2 100644
+--- a/engine/hvf/hvf/src/memory.rs
++++ b/engine/hvf/hvf/src/memory.rs
+@@ -32,36 +32,31 @@ impl GuestRegion {
+         if ptr as isize == -1 {
+             return Err(std::io::Error::last_os_error());
+         }
+-        // Distinct VM objects bound map fragmentation and permit replacement on macOS.
+-        for offset in (0..len).step_by(RECLAIM_BLOCK) {
+-            let size = (len - offset).min(RECLAIM_BLOCK);
+-            let block = unsafe { mmap(ptr.add(offset), size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | 0x10, -1, 0) };
+-            if block as isize == -1 { unsafe { munmap(ptr, len); } return Err(std::io::Error::last_os_error()); }
+-        }
+         Ok(GuestRegion { ptr: NonNull::new(ptr).unwrap(), len, guest_address })
+     }
+ 
+-    /// The caller holds a guest-owned free-page report until every mapping is restored.
++    /// Reclaims `[address, address + len)` in a single subrange unmap/replace/remap
++    /// pass, preserving contiguous 32 MiB Stage-2 hugepage mappings elsewhere and
++    /// minimizing Stage-2 TLB shootdowns across running vCPUs.
+     pub unsafe fn reclaim(&self, address: u64, len: usize) -> std::io::Result<usize> {
+-        if !self.contains(address, len) || address % 65536 != 0 || len % 65536 != 0 {
++        if len == 0 || !self.contains(address, len) || address % PAGE_SIZE as u64 != 0 || len % PAGE_SIZE != 0 {
+             return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "unaligned/out-of-range reclaim"));
+         }
+-        let mut reclaimed = 0;
+-        let mut offset = 0;
+-        while offset < len {
+-            let ipa = address + offset as u64;
+-            let chunk = if ipa % RECLAIM_BLOCK as u64 == 0 && len - offset >= RECLAIM_BLOCK { RECLAIM_BLOCK } else { 65536 };
+-            let ptr = unsafe { self.as_ptr().add((ipa - self.guest_address) as usize) };
+-            if unsafe { crate::sys::hv_vm_unmap(ipa, chunk) } != 0 { break; }
+-            let fresh = unsafe { mmap(ptr, chunk, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | 0x10, -1, 0) };
+-            // A failed replacement leaves the old object intact. Restore either object before ACK.
+-            let mapped = unsafe { crate::sys::hv_vm_map(ptr.cast(), ipa, chunk, crate::Protection::RWX.flags()) };
+-            if mapped != 0 { eprintln!("[memory] cannot restore guest mapping: {mapped}"); std::process::abort(); }
+-            if fresh as isize == -1 { break; }
+-            reclaimed += chunk;
+-            offset += chunk;
++        let ptr = unsafe { self.as_ptr().add((address - self.guest_address) as usize) };
++        if unsafe { crate::sys::hv_vm_unmap(address, len) } != 0 {
++            return Ok(0);
++        }
++        let fresh = unsafe { mmap(ptr, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | 0x10, -1, 0) };
++        // A failed replacement leaves the old object intact. Restore either object before ACK.
++        let mapped = unsafe { crate::sys::hv_vm_map(ptr.cast(), address, len, crate::Protection::RWX.flags()) };
++        if mapped != 0 {
++            eprintln!("[memory] cannot restore guest mapping: {mapped}");
++            std::process::abort();
++        }
++        if fresh as isize == -1 {
++            return Ok(0);
+         }
+-        Ok(reclaimed)
++        Ok(len)
+     }
+ 
+     pub fn as_ptr(&self) -> *mut u8 {
+diff --git a/engine/hvf/vmm/src/disk.rs b/engine/hvf/vmm/src/disk.rs
+index cc661aa..3c7481b 100644
+--- a/engine/hvf/vmm/src/disk.rs
++++ b/engine/hvf/vmm/src/disk.rs
+@@ -1,12 +1,35 @@
+ //! Disk backends for virtio-blk: a plain file, or a GPT disk composed from
+ //! one file per partition (like crosvm's composite disks), so Android sees
+ //! `/dev/block/by-name/<partition>` without copying images into one file.
++//!
++//! Optimized for macOS & APFS:
++//! - Read-only partitions (`boot`, `init_boot`, `vendor_boot`, `vbmeta_*`) are
++//!   memory-mapped (`MAP_SHARED`, `MADV_WILLNEED`) for zero-syscall reads.
++//! - Writable partitions enable XNU `F_RDAHEAD`, share deduplicated file handles,
++//!   and track per-file `dirty` state so `T_FLUSH` only flushes modified files.
++//! - Multi-segment scatter-gather DMA uses `preadv`/`pwritev` directly into
++//!   contiguous `GuestMemory`.
++//! - `T_DISCARD` and `T_WRITE_ZEROES` punch sparse APFS extents via `F_PUNCHHOLE`.
+ 
++use std::collections::HashMap;
+ use std::fs::File;
+-use std::io;
++use std::io::{self, IoSlice, IoSliceMut};
++use std::os::fd::AsRawFd;
+ use std::os::unix::fs::FileExt;
++use std::path::PathBuf;
++use std::sync::Arc;
++use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+ 
+ pub const SECTOR: u64 = 512;
++const APFS_BLOCK: u64 = 4096;
++
++#[repr(C)]
++struct Fpunchhole {
++    fp_flags: u32,
++    reserved: u32,
++    fp_offset: libc::off_t,
++    fp_length: libc::off_t,
++}
+ 
+ pub trait Disk: Send + Sync {
+     fn size(&self) -> u64;
+@@ -14,6 +37,41 @@ pub trait Disk: Send + Sync {
+     fn read_at(&self, buf: &mut [u8], offset: u64) -> io::Result<()>;
+     fn write_at(&self, buf: &[u8], offset: u64) -> io::Result<()>;
+     fn flush(&self) -> io::Result<()>;
++
++    fn supports_vectored_io(&self) -> bool {
++        false
++    }
++
++    fn read_vectored_at(&self, bufs: &mut [IoSliceMut<'_>], mut offset: u64) -> io::Result<()> {
++        for buf in bufs {
++            self.read_at(buf, offset)?;
++            offset = offset.saturating_add(buf.len() as u64);
++        }
++        Ok(())
++    }
++
++    fn write_vectored_at(&self, bufs: &[IoSlice<'_>], mut offset: u64) -> io::Result<()> {
++        for buf in bufs {
++            self.write_at(buf, offset)?;
++            offset = offset.saturating_add(buf.len() as u64);
++        }
++        Ok(())
++    }
++
++    fn discard(&self, _offset: u64, _len: u64) -> io::Result<()> {
++        Ok(())
++    }
++
++    fn write_zeroes(&self, mut offset: u64, mut len: u64) -> io::Result<()> {
++        const ZEROS: [u8; 65536] = [0u8; 65536];
++        while len > 0 {
++            let step = len.min(ZEROS.len() as u64) as usize;
++            self.write_at(&ZEROS[..step], offset)?;
++            offset += step as u64;
++            len -= step as u64;
++        }
++        Ok(())
++    }
+ }
+ 
+ /// Reads `buf` from `file` at `offset`; past the end of the file reads zeros.
+@@ -31,16 +89,177 @@ fn read_file(file: &File, buf: &mut [u8], offset: u64) -> io::Result<()> {
+     Ok(())
+ }
+ 
++struct MappedReadOnly {
++    ptr: *const u8,
++    len: usize,
++}
++
++// SAFETY: `MappedReadOnly` owns an immutable `PROT_READ` mapping of a read-only partition image.
++unsafe impl Send for MappedReadOnly {}
++unsafe impl Sync for MappedReadOnly {}
++
++impl Drop for MappedReadOnly {
++    fn drop(&mut self) {
++        if self.len > 0 {
++            unsafe {
++                libc::munmap(self.ptr.cast_mut().cast(), self.len);
++            }
++        }
++    }
++}
++
++struct PartitionFile {
++    file: File,
++    raw_len: AtomicU64,
++    mapped: Option<MappedReadOnly>,
++    dirty: AtomicBool,
++}
++
++impl PartitionFile {
++    fn open(path: &PathBuf, read_only: bool) -> io::Result<Arc<Self>> {
++        let file = std::fs::OpenOptions::new()
++            .read(true)
++            .write(!read_only)
++            .open(path)
++            .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", path.display())))?;
++        let raw_len = file.metadata()?.len();
++        let mapped = if read_only && raw_len > 0 && raw_len <= (1u64 << 32) {
++            let len = raw_len as usize;
++            let ptr = unsafe {
++                libc::mmap(
++                    std::ptr::null_mut(),
++                    len,
++                    libc::PROT_READ,
++                    libc::MAP_SHARED,
++                    file.as_raw_fd(),
++                    0,
++                )
++            };
++            if ptr != libc::MAP_FAILED && !ptr.is_null() {
++                unsafe {
++                    libc::madvise(ptr, len, libc::MADV_WILLNEED);
++                }
++                Some(MappedReadOnly { ptr: ptr.cast::<u8>(), len })
++            } else {
++                None
++            }
++        } else {
++            unsafe {
++                libc::fcntl(file.as_raw_fd(), libc::F_RDAHEAD, 1);
++            }
++            None
++        };
++        Ok(Arc::new(Self {
++            file,
++            raw_len: AtomicU64::new(raw_len),
++            mapped,
++            dirty: AtomicBool::new(false),
++        }))
++    }
++
++    fn read_slice(&self, out: &mut [u8], part_offset: u64) -> io::Result<()> {
++        if let Some(m) = &self.mapped {
++            let start = (part_offset as usize).min(m.len);
++            let avail = m.len.saturating_sub(start).min(out.len());
++            if avail > 0 {
++                unsafe {
++                    std::ptr::copy_nonoverlapping(m.ptr.add(start), out.as_mut_ptr(), avail);
++                }
++            }
++            if avail < out.len() {
++                out[avail..].fill(0);
++            }
++            return Ok(());
++        }
++        read_file(&self.file, out, part_offset)
++    }
++
++    fn refresh_raw_len(&self) {
++        if let Ok(meta) = self.file.metadata() {
++            self.raw_len.fetch_max(meta.len(), Ordering::AcqRel);
++        }
++    }
++
++    fn write_slice(&self, data: &[u8], part_offset: u64) -> io::Result<()> {
++        if data.is_empty() {
++            return Ok(());
++        }
++        // Mark dirty before the syscall so a partial write followed by an I/O
++        // error is never skipped by a subsequent FLUSH, and refresh `raw_len`
++        // from kernel metadata if `write_all_at` partially extended the file.
++        self.dirty.store(true, Ordering::Release);
++        if let Err(err) = self.file.write_all_at(data, part_offset) {
++            self.refresh_raw_len();
++            return Err(err);
++        }
++        let end = part_offset.saturating_add(data.len() as u64);
++        self.raw_len.fetch_max(end, Ordering::AcqRel);
++        Ok(())
++    }
++
++    fn punch_or_zero(&self, part_offset: u64, len: u64, must_zero: bool) -> io::Result<()> {
++        if len == 0 {
++            return Ok(());
++        }
++        let current_eof = self.raw_len.load(Ordering::Acquire);
++        if part_offset >= current_eof {
++            // Bytes beyond raw file EOF already read back as zeros in `read_file`.
++            return Ok(());
++        }
++        let actual_end = part_offset.saturating_add(len).min(current_eof);
++        let aligned_start = part_offset.next_multiple_of(APFS_BLOCK);
++        let aligned_end = actual_end & !(APFS_BLOCK - 1);
++
++        let mut punched = false;
++        if aligned_start < aligned_end {
++            let hole = Fpunchhole {
++                fp_flags: 0,
++                reserved: 0,
++                fp_offset: aligned_start as libc::off_t,
++                fp_length: (aligned_end - aligned_start) as libc::off_t,
++            };
++            punched = unsafe { libc::fcntl(self.file.as_raw_fd(), libc::F_PUNCHHOLE, &hole) == 0 };
++            if punched {
++                self.dirty.store(true, Ordering::Release);
++            }
++        }
++
++        if punched {
++            if must_zero {
++                const ZERO_4K: [u8; APFS_BLOCK as usize] = [0u8; APFS_BLOCK as usize];
++                if part_offset < aligned_start {
++                    let head = (aligned_start - part_offset) as usize;
++                    self.file.write_all_at(&ZERO_4K[..head], part_offset)?;
++                }
++                if aligned_end < actual_end {
++                    let tail = (actual_end - aligned_end) as usize;
++                    self.file.write_all_at(&ZERO_4K[..tail], aligned_end)?;
++                }
++            }
++        } else if must_zero {
++            self.dirty.store(true, Ordering::Release);
++            const ZEROS: [u8; 65536] = [0u8; 65536];
++            let mut cur = part_offset;
++            while cur < actual_end {
++                let step = (actual_end - cur).min(ZEROS.len() as u64) as usize;
++                self.file.write_all_at(&ZEROS[..step], cur)?;
++                cur += step as u64;
++            }
++        }
++        Ok(())
++    }
++}
++
+ /// One partition of a composite disk.
+ pub struct PartitionSpec {
+     pub name: String,
+-    pub path: std::path::PathBuf,
++    pub path: PathBuf,
+     pub read_only: bool,
+ }
+ 
+ struct Partition {
+     name: String,
+-    file: File,
++    backing: Arc<PartitionFile>,
+     start: u64,
+     size: u64,
+     read_only: bool,
+@@ -51,6 +270,7 @@ pub struct CompositeDisk {
+     tail: Vec<u8>,
+     tail_start: u64,
+     partitions: Vec<Partition>,
++    writable_files: Vec<Arc<PartitionFile>>,
+     size: u64,
+ }
+ 
+@@ -66,15 +286,30 @@ const LINUX_DATA: [u8; 16] = [
+ impl CompositeDisk {
+     pub fn new(specs: &[PartitionSpec], disk_seed: &str) -> io::Result<CompositeDisk> {
+         let mut partitions = Vec::new();
++        let mut writable_files = Vec::new();
++        let mut shared_by_key: HashMap<(PathBuf, bool), Arc<PartitionFile>> = HashMap::new();
+         let mut offset = ALIGN;
+         for spec in specs {
+-            let file = std::fs::OpenOptions::new()
+-                .read(true)
+-                .write(!spec.read_only)
+-                .open(&spec.path)
+-                .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", spec.path.display())))?;
+-            let size = file.metadata()?.len().next_multiple_of(4096).max(4096);
+-            partitions.push(Partition { name: spec.name.clone(), file, start: offset, size, read_only: spec.read_only });
++            let key_path = spec.path.canonicalize().unwrap_or_else(|_| spec.path.clone());
++            let backing = if let Some(existing) = shared_by_key.get(&(key_path.clone(), spec.read_only)) {
++                existing.clone()
++            } else {
++                let opened = PartitionFile::open(&spec.path, spec.read_only)?;
++                if !spec.read_only {
++                    writable_files.push(opened.clone());
++                }
++                shared_by_key.insert((key_path, spec.read_only), opened.clone());
++                opened
++            };
++            let raw_len = backing.raw_len.load(Ordering::Acquire);
++            let size = raw_len.next_multiple_of(4096).max(4096);
++            partitions.push(Partition {
++                name: spec.name.clone(),
++                backing,
++                start: offset,
++                size,
++                read_only: spec.read_only,
++            });
+             offset = (offset + size).next_multiple_of(ALIGN);
+         }
+         let size = offset + ALIGN;
+@@ -129,31 +364,51 @@ impl CompositeDisk {
+         let tail_start = size - (ENTRIES_SECTORS + 1) * SECTOR;
+         let mut tail = entries.clone();
+         tail.extend(header(total_sectors - 1, 1, total_sectors - 1 - ENTRIES_SECTORS));
+-        Ok(CompositeDisk { head, tail, tail_start, partitions, size })
++        Ok(CompositeDisk { head, tail, tail_start, partitions, writable_files, size })
+     }
+ 
+     pub fn layout(&self) -> Vec<(String, u64, u64)> {
+         self.partitions.iter().map(|p| (p.name.clone(), p.start, p.size)).collect()
+     }
+ 
++    #[inline]
++    fn single_partition_for(&self, offset: u64, len: u64) -> Option<&Partition> {
++        let end = offset.checked_add(len)?;
++        if offset < self.head.len() as u64 || end > self.tail_start {
++            return None;
++        }
++        let idx = self.partitions.partition_point(|p| p.start <= offset);
++        if idx == 0 {
++            return None;
++        }
++        let p = &self.partitions[idx - 1];
++        (end <= p.start + p.size).then_some(p)
++    }
++
+     /// Calls `f` for each piece of [offset, offset + len): (piece offset in the
+-    /// request, its length, what backs it).
+-    fn segments(&self, offset: u64, len: usize, mut f: impl FnMut(usize, usize, Backing) -> io::Result<()>) -> io::Result<()> {
+-        let end = offset + len as u64;
++    /// request, its length, what backs it). Uses binary search over sorted partitions.
++    fn segments(&self, offset: u64, len: u64, mut f: impl FnMut(u64, u64, Backing) -> io::Result<()>) -> io::Result<()> {
++        let Some(end) = offset.checked_add(len).filter(|&end| end <= self.size) else {
++            return Err(io::Error::new(io::ErrorKind::InvalidInput, "disk access out of range"));
++        };
+         let mut at = offset;
+         while at < end {
+             let (piece_end, backing) = if at < self.head.len() as u64 {
+                 (self.head.len() as u64, Backing::Head)
+             } else if at >= self.tail_start {
+                 (self.size, Backing::Tail)
+-            } else if let Some((i, p)) = self.partitions.iter().enumerate().find(|(_, p)| at >= p.start && at < p.start + p.size) {
+-                (p.start + p.size, Backing::Partition(i))
+             } else {
+-                let next = self.partitions.iter().map(|p| p.start).filter(|&s| s > at).min().unwrap_or(self.tail_start);
+-                (next, Backing::Gap)
++                let idx = self.partitions.partition_point(|p| p.start <= at);
++                if idx > 0 && at < self.partitions[idx - 1].start + self.partitions[idx - 1].size {
++                    let p = &self.partitions[idx - 1];
++                    (p.start + p.size, Backing::Partition(idx - 1))
++                } else {
++                    let next = self.partitions.get(idx).map(|p| p.start).unwrap_or(self.tail_start);
++                    (next, Backing::Gap)
++                }
+             };
+             let piece_end = piece_end.min(end);
+-            f((at - offset) as usize, (piece_end - at) as usize, backing)?;
++            f(at - offset, piece_end - at, backing)?;
+             at = piece_end;
+         }
+         Ok(())
+@@ -167,6 +422,103 @@ enum Backing {
+     Partition(usize),
+ }
+ 
++fn preadv_all(fd: i32, bufs: &mut [IoSliceMut<'_>], mut file_offset: u64) -> io::Result<()> {
++    let mut idx = 0usize;
++    let mut head_advance = 0usize;
++    let mut iovs: Vec<libc::iovec> = Vec::new();
++    while idx < bufs.len() {
++        while idx < bufs.len() && head_advance >= bufs[idx].len() {
++            head_advance = 0;
++            idx += 1;
++        }
++        if idx >= bufs.len() {
++            break;
++        }
++        let batch = (bufs.len() - idx).min(libc::IOV_MAX as usize);
++        iovs.clear();
++        for (k, slice) in bufs[idx..idx + batch].iter_mut().enumerate() {
++            let sub = if k == 0 { &mut slice[head_advance..] } else { &mut slice[..] };
++            iovs.push(libc::iovec { iov_base: sub.as_mut_ptr().cast(), iov_len: sub.len() });
++        }
++        let rc = unsafe { libc::preadv(fd, iovs.as_ptr(), iovs.len() as i32, file_offset as libc::off_t) };
++        if rc < 0 {
++            let err = io::Error::last_os_error();
++            if err.kind() == io::ErrorKind::Interrupted {
++                continue;
++            }
++            return Err(err);
++        }
++        if rc == 0 {
++            // Reached raw file EOF: zero-fill remaining tail buffers.
++            bufs[idx][head_advance..].fill(0);
++            for slice in &mut bufs[idx + 1..] {
++                slice.fill(0);
++            }
++            break;
++        }
++        let mut got = rc as usize;
++        file_offset += got as u64;
++        while got > 0 && idx < bufs.len() {
++            let rem = bufs[idx].len() - head_advance;
++            if got >= rem {
++                got -= rem;
++                head_advance = 0;
++                idx += 1;
++            } else {
++                head_advance += got;
++                got = 0;
++            }
++        }
++    }
++    Ok(())
++}
++
++fn pwritev_all(fd: i32, bufs: &[IoSlice<'_>], mut file_offset: u64) -> io::Result<()> {
++    let mut idx = 0usize;
++    let mut head_advance = 0usize;
++    let mut iovs: Vec<libc::iovec> = Vec::new();
++    while idx < bufs.len() {
++        while idx < bufs.len() && head_advance >= bufs[idx].len() {
++            head_advance = 0;
++            idx += 1;
++        }
++        if idx >= bufs.len() {
++            break;
++        }
++        let batch = (bufs.len() - idx).min(libc::IOV_MAX as usize);
++        iovs.clear();
++        for (k, slice) in bufs[idx..idx + batch].iter().enumerate() {
++            let sub = if k == 0 { &slice[head_advance..] } else { &slice[..] };
++            iovs.push(libc::iovec { iov_base: sub.as_ptr().cast_mut().cast(), iov_len: sub.len() });
++        }
++        let rc = unsafe { libc::pwritev(fd, iovs.as_ptr(), iovs.len() as i32, file_offset as libc::off_t) };
++        if rc < 0 {
++            let err = io::Error::last_os_error();
++            if err.kind() == io::ErrorKind::Interrupted {
++                continue;
++            }
++            return Err(err);
++        }
++        if rc == 0 {
++            return Err(io::Error::new(io::ErrorKind::WriteZero, "pwritev wrote 0 bytes"));
++        }
++        let mut put = rc as usize;
++        file_offset += put as u64;
++        while put > 0 && idx < bufs.len() {
++            let rem = bufs[idx].len() - head_advance;
++            if put >= rem {
++                put -= rem;
++                head_advance = 0;
++                idx += 1;
++            } else {
++                head_advance += put;
++                put = 0;
++            }
++        }
++    }
++    Ok(())
++}
++
+ impl Disk for CompositeDisk {
+     fn size(&self) -> u64 {
+         self.size
+@@ -176,20 +528,28 @@ impl Disk for CompositeDisk {
+         false
+     }
+ 
++    fn supports_vectored_io(&self) -> bool {
++        true
++    }
++
+     fn read_at(&self, buf: &mut [u8], offset: u64) -> io::Result<()> {
+-        self.segments(offset, buf.len(), |at, len, backing| {
+-            let out = &mut buf[at..at + len];
+-            let disk_offset = offset + at as u64;
++        if let Some(p) = self.single_partition_for(offset, buf.len() as u64) {
++            return p.backing.read_slice(buf, offset - p.start);
++        }
++        self.segments(offset, buf.len() as u64, |at, len, backing| {
++            let (at_u, len_u) = (at as usize, len as usize);
++            let out = &mut buf[at_u..at_u + len_u];
++            let disk_offset = offset + at;
+             match backing {
+-                Backing::Head => out.copy_from_slice(&self.head[disk_offset as usize..disk_offset as usize + len]),
++                Backing::Head => out.copy_from_slice(&self.head[disk_offset as usize..disk_offset as usize + len_u]),
+                 Backing::Tail => {
+                     let t = (disk_offset - self.tail_start) as usize;
+-                    out.copy_from_slice(&self.tail[t..t + len]);
++                    out.copy_from_slice(&self.tail[t..t + len_u]);
+                 }
+                 Backing::Gap => out.fill(0),
+                 Backing::Partition(i) => {
+                     let p = &self.partitions[i];
+-                    read_file(&p.file, out, disk_offset - p.start)?;
++                    p.backing.read_slice(out, disk_offset - p.start)?;
+                 }
+             }
+             Ok(())
+@@ -197,22 +557,105 @@ impl Disk for CompositeDisk {
+     }
+ 
+     fn write_at(&self, buf: &[u8], offset: u64) -> io::Result<()> {
+-        self.segments(offset, buf.len(), |at, len, backing| match backing {
++        if let Some(p) = self.single_partition_for(offset, buf.len() as u64) {
++            if p.read_only {
++                return Err(io::Error::new(io::ErrorKind::PermissionDenied, format!("{} is read-only", p.name)));
++            }
++            return p.backing.write_slice(buf, offset - p.start);
++        }
++        self.segments(offset, buf.len() as u64, |at, len, backing| match backing {
+             Backing::Partition(i) => {
+                 let p = &self.partitions[i];
+                 if p.read_only {
+                     return Err(io::Error::new(io::ErrorKind::PermissionDenied, format!("{} is read-only", p.name)));
+                 }
+-                p.file.write_all_at(&buf[at..at + len], offset + at as u64 - p.start)
++                let (at_u, len_u) = (at as usize, len as usize);
++                p.backing.write_slice(&buf[at_u..at_u + len_u], offset + at - p.start)
+             }
+             // Partition tables and gaps are not persisted.
+             _ => Ok(()),
+         })
+     }
+ 
++    fn read_vectored_at(&self, bufs: &mut [IoSliceMut<'_>], mut offset: u64) -> io::Result<()> {
++        let total: u64 = bufs.iter().map(|b| b.len() as u64).sum();
++        if let Some(p) = self.single_partition_for(offset, total) {
++            let mut part_off = offset - p.start;
++            if p.backing.mapped.is_some() {
++                for b in bufs {
++                    p.backing.read_slice(b, part_off)?;
++                    part_off += b.len() as u64;
++                }
++                return Ok(());
++            }
++            return preadv_all(p.backing.file.as_raw_fd(), bufs, part_off);
++        }
++        for b in bufs {
++            self.read_at(b, offset)?;
++            offset += b.len() as u64;
++        }
++        Ok(())
++    }
++
++    fn write_vectored_at(&self, bufs: &[IoSlice<'_>], mut offset: u64) -> io::Result<()> {
++        let total: u64 = bufs.iter().map(|b| b.len() as u64).sum();
++        if let Some(p) = self.single_partition_for(offset, total) {
++            if p.read_only {
++                return Err(io::Error::new(io::ErrorKind::PermissionDenied, format!("{} is read-only", p.name)));
++            }
++            if total == 0 {
++                return Ok(());
++            }
++            let part_off = offset - p.start;
++            p.backing.dirty.store(true, Ordering::Release);
++            if let Err(err) = pwritev_all(p.backing.file.as_raw_fd(), bufs, part_off) {
++                p.backing.refresh_raw_len();
++                return Err(err);
++            }
++            p.backing.raw_len.fetch_max(part_off + total, Ordering::AcqRel);
++            return Ok(());
++        }
++        for b in bufs {
++            self.write_at(b, offset)?;
++            offset = offset.saturating_add(b.len() as u64);
++        }
++        Ok(())
++    }
++
++    fn discard(&self, offset: u64, len: u64) -> io::Result<()> {
++        self.segments(offset, len, |at, piece_len, backing| match backing {
++            Backing::Partition(i) => {
++                let p = &self.partitions[i];
++                if p.read_only {
++                    return Err(io::Error::new(io::ErrorKind::PermissionDenied, format!("{} is read-only", p.name)));
++                }
++                p.backing.punch_or_zero(offset + at - p.start, piece_len, false)
++            }
++            _ => Ok(()),
++        })
++    }
++
++    fn write_zeroes(&self, offset: u64, len: u64) -> io::Result<()> {
++        self.segments(offset, len, |at, piece_len, backing| match backing {
++            Backing::Partition(i) => {
++                let p = &self.partitions[i];
++                if p.read_only {
++                    return Err(io::Error::new(io::ErrorKind::PermissionDenied, format!("{} is read-only", p.name)));
++                }
++                p.backing.punch_or_zero(offset + at - p.start, piece_len, true)
++            }
++            _ => Ok(()),
++        })
++    }
++
+     fn flush(&self) -> io::Result<()> {
+-        for p in self.partitions.iter().filter(|p| !p.read_only) {
+-            p.file.sync_data()?;
++        for backing in &self.writable_files {
++            if backing.dirty.swap(false, Ordering::AcqRel) {
++                if let Err(e) = backing.file.sync_data() {
++                    backing.dirty.store(true, Ordering::Release);
++                    return Err(e);
++                }
++            }
+         }
+         Ok(())
+     }
+@@ -248,6 +691,7 @@ pub fn crc32(data: &[u8]) -> u32 {
+ #[cfg(test)]
+ mod tests {
+     use super::*;
++    use std::os::unix::fs::MetadataExt;
+ 
+     #[test]
+     fn crc32_matches_the_standard_check_value() {
+@@ -286,9 +730,85 @@ mod tests {
+         assert_eq!(&std::fs::read(&a).unwrap()[10..12], &[1, 2]);
+         assert!(disk.write_at(&[1], layout[1].1).is_err());
+ 
++        // Read-only mmap partition returns exact contents.
++        let mut ro_buf = vec![0u8; 4096];
++        disk.read_at(&mut ro_buf, layout[1].1).unwrap();
++        assert!(ro_buf.iter().all(|&x| x == 0xbb));
++
+         let mut last = vec![0u8; 512];
+         disk.read_at(&mut last, disk.size() - 512).unwrap();
+         assert_eq!(&last[0..8], b"EFI PART");
+         std::fs::remove_dir_all(dir).unwrap();
+     }
++
++    #[test]
++    fn vectored_io_punch_hole_write_zeroes_and_dirty_flush_preserve_exact_bytes() {
++        let dir = std::env::temp_dir().join(format!("avo-apfs-disk-test-{}", std::process::id()));
++        let _ = std::fs::remove_dir_all(&dir);
++        std::fs::create_dir_all(&dir).unwrap();
++        let data_img = dir.join("userdata.img");
++        let clean_img = dir.join("clean.img");
++        std::fs::write(&data_img, vec![0x5a; 256 * 1024]).unwrap();
++        std::fs::write(&clean_img, vec![0x11; 8192]).unwrap();
++
++        let disk = CompositeDisk::new(
++            &[
++                PartitionSpec { name: "userdata".into(), path: data_img.clone(), read_only: false },
++                PartitionSpec { name: "clean".into(), path: clean_img.clone(), read_only: false },
++            ],
++            "apfs-test",
++        )
++        .unwrap();
++        let base = disk.layout()[0].1;
++
++        // Clean initially; vectored write marks only userdata dirty.
++        assert!(!disk.writable_files[0].dirty.load(Ordering::Acquire));
++        assert!(!disk.writable_files[1].dirty.load(Ordering::Acquire));
++        let s0 = [0xdeu8; 4096];
++        let s1 = [0xadu8; 4096];
++        disk.write_vectored_at(&[IoSlice::new(&s0), IoSlice::new(&s1)], base + 4096).unwrap();
++        assert!(disk.writable_files[0].dirty.load(Ordering::Acquire));
++        assert!(!disk.writable_files[1].dirty.load(Ordering::Acquire));
++        disk.flush().unwrap();
++        assert!(!disk.writable_files[0].dirty.load(Ordering::Acquire));
++
++        let mut r0 = [0u8; 4096];
++        let mut r1 = [0u8; 4096];
++        disk.read_vectored_at(&mut [IoSliceMut::new(&mut r0), IoSliceMut::new(&mut r1)], base + 4096).unwrap();
++        assert_eq!(r0, s0);
++        assert_eq!(r1, s1);
++
++        // Unaligned write_zeroes across multiple 4 KiB blocks preserves neighbor bytes and zeroes exact span.
++        let z_start = 1000u64;
++        let z_len = 65536u64 + 777;
++        disk.write_zeroes(base + z_start, z_len).unwrap();
++        let raw = std::fs::read(&data_img).unwrap();
++        assert!(raw[..z_start as usize].iter().all(|&b| b == 0x5a));
++        assert!(raw[z_start as usize..(z_start + z_len) as usize].iter().all(|&b| b == 0));
++        assert!(raw[(z_start + z_len) as usize..].iter().all(|&b| b == 0x5a));
++
++        // Full aligned discard punches APFS holes and shrinks allocated blocks when on APFS.
++        std::fs::write(&data_img, vec![0x77; 256 * 1024]).unwrap();
++        let disk2 = CompositeDisk::new(
++            &[PartitionSpec { name: "userdata".into(), path: data_img.clone(), read_only: false }],
++            "apfs-punch",
++        )
++        .unwrap();
++        let blocks_before = std::fs::metadata(&data_img).unwrap().blocks();
++        disk2.write_zeroes(disk2.layout()[0].1, 256 * 1024).unwrap();
++        disk2.flush().unwrap();
++        let blocks_after = std::fs::metadata(&data_img).unwrap().blocks();
++        assert!(blocks_after <= blocks_before);
++        assert!(std::fs::read(&data_img).unwrap().iter().all(|&b| b == 0));
++
++        // Out-of-bounds and u64-overflowing ranges must return InvalidInput immediately without looping.
++        let mut oob = [0u8; 512];
++        assert_eq!(disk2.read_at(&mut oob, disk2.size()).unwrap_err().kind(), io::ErrorKind::InvalidInput);
++        assert_eq!(disk2.write_at(&oob, disk2.size()).unwrap_err().kind(), io::ErrorKind::InvalidInput);
++        assert_eq!(disk2.discard(disk2.size(), 4096).unwrap_err().kind(), io::ErrorKind::InvalidInput);
++        assert_eq!(disk2.write_zeroes(disk2.size() - 256, 512).unwrap_err().kind(), io::ErrorKind::InvalidInput);
++        assert_eq!(disk2.discard(u64::MAX - 512, 4096).unwrap_err().kind(), io::ErrorKind::InvalidInput);
++
++        std::fs::remove_dir_all(dir).unwrap();
++    }
+ }
+diff --git a/engine/hvf/vmm/src/frames.rs b/engine/hvf/vmm/src/frames.rs
+index ef7633f..5d52987 100644
+--- a/engine/hvf/vmm/src/frames.rs
++++ b/engine/hvf/vmm/src/frames.rs
+@@ -23,6 +23,7 @@
+ //! the scanout is unplugged and its file deleted.
+ 
+ use crate::virtio::gpu::{Format, Frame, FrameSink, MAX_SCANOUTS};
++use std::ffi::CString;
+ use std::fs::OpenOptions;
+ use std::os::fd::AsRawFd;
+ use std::path::{Path, PathBuf};
+@@ -45,8 +46,22 @@ const MAP_SHARED: i32 = 0x0001;
+ /// Where events go (the control server's subscribers).
+ pub type EventSink = Arc<dyn Fn(String) + Send + Sync>;
+ 
++enum SurfaceBacking {
++    File(PathBuf),
++    Shm { c_name: CString, announce: String },
++}
++
++impl SurfaceBacking {
++    fn announce_target(&self) -> String {
++        match self {
++            SurfaceBacking::File(path) => path.display().to_string(),
++            SurfaceBacking::Shm { announce, .. } => announce.clone(),
++        }
++    }
++}
++
+ struct Surface {
+-    path: PathBuf,
++    backing: SurfaceBacking,
+     map: *mut u8,
+     len: usize,
+     width: u32,
+@@ -63,19 +78,44 @@ struct Surface {
+ unsafe impl Send for Surface {}
+ 
+ impl Surface {
+-    fn create(path: PathBuf, generation: u32, width: u32, height: u32, format: Format) -> std::io::Result<Surface> {
++    fn create(path: PathBuf, scanout: usize, generation: u32, width: u32, height: u32, format: Format, use_shm: bool) -> std::io::Result<Surface> {
+         let stride = width as usize * 4;
+         let buffer_size = (stride * height as usize).next_multiple_of(4096);
+         let len = HEADER + BUFFERS * buffer_size;
+-        let file = OpenOptions::new().read(true).write(true).create(true).truncate(true).open(&path)?;
+-        let mapped = file.set_len(len as u64).and_then(|()| {
+-            let map = unsafe { mmap(std::ptr::null_mut(), len, PROT_READ | PROT_WRITE, MAP_SHARED, file.as_raw_fd(), 0) };
+-            if map as isize == -1 { Err(std::io::Error::last_os_error()) } else { Ok(map) }
+-        });
+-        // A layout that could not be made leaves no file behind.
+-        let map = mapped.inspect_err(|_| {
+-            let _ = std::fs::remove_file(&path);
+-        })?;
++        let (backing, map) = if use_shm {
++            // macOS PSHMNAMLEN is 31 bytes; keep the name compact and owner-private (0600).
++            let raw_name = format!("/gp-{}-{scanout}-{generation}", std::process::id());
++            let c_name = CString::new(raw_name.clone()).unwrap();
++            unsafe { libc::shm_unlink(c_name.as_ptr()) };
++            let fd = unsafe { libc::shm_open(c_name.as_ptr(), libc::O_CREAT | libc::O_EXCL | libc::O_RDWR, 0o600) };
++            if fd < 0 {
++                return Err(std::io::Error::last_os_error());
++            }
++            let sized = unsafe { libc::ftruncate(fd, len as libc::off_t) == 0 };
++            let map = if sized {
++                unsafe { mmap(std::ptr::null_mut(), len, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0) }
++            } else {
++                usize::MAX as *mut u8
++            };
++            let err = std::io::Error::last_os_error();
++            unsafe { libc::close(fd) };
++            if !sized || map as isize == -1 {
++                unsafe { libc::shm_unlink(c_name.as_ptr()) };
++                return Err(err);
++            }
++            (SurfaceBacking::Shm { c_name, announce: format!("shm:{raw_name}") }, map)
++        } else {
++            let file = OpenOptions::new().read(true).write(true).create(true).truncate(true).open(&path)?;
++            let mapped = file.set_len(len as u64).and_then(|()| {
++                let map = unsafe { mmap(std::ptr::null_mut(), len, PROT_READ | PROT_WRITE, MAP_SHARED, file.as_raw_fd(), 0) };
++                if map as isize == -1 { Err(std::io::Error::last_os_error()) } else { Ok(map) }
++            });
++            // A layout that could not be made leaves no file behind.
++            let map = mapped.inspect_err(|_| {
++                let _ = std::fs::remove_file(&path);
++            })?;
++            (SurfaceBacking::File(path), map)
++        };
+         let header = unsafe { std::slice::from_raw_parts_mut(map, HEADER) };
+         header[0..4].copy_from_slice(MAGIC);
+         let mut put = |at: usize, value: u32| header[at..at + 4].copy_from_slice(&value.to_le_bytes());
+@@ -88,7 +128,7 @@ impl Surface {
+         put(28, BUFFERS as u32);
+         put(32, HEADER as u32);
+         put(36, buffer_size as u32);
+-        Ok(Surface { path, map, len, width, height, format, buffer_size, sequence: 0, generation, announced: false })
++        Ok(Surface { backing, map, len, width, height, format, buffer_size, sequence: 0, generation, announced: false })
+     }
+ 
+     /// The buffer the next frame goes into: never the newest one, which
+@@ -143,7 +183,14 @@ impl Drop for Surface {
+     fn drop(&mut self) {
+         unsafe { munmap(self.map, self.len) };
+         // Readers keep their mapping; the name goes away with the layout.
+-        let _ = std::fs::remove_file(&self.path);
++        match &self.backing {
++            SurfaceBacking::File(path) => {
++                let _ = std::fs::remove_file(path);
++            }
++            SurfaceBacking::Shm { c_name, .. } => {
++                unsafe { libc::shm_unlink(c_name.as_ptr()) };
++            }
++        }
+     }
+ }
+ 
+@@ -170,6 +217,7 @@ fn alpha_last(pixels: &mut [u8]) {
+ 
+ pub struct SharedFrames {
+     directory: PathBuf,
++    use_shm: bool,
+     /// The guest fills buffers declared as B8G8R8A8 with R8G8B8A8 bytes (and
+     /// the other way round): report what the bytes really are.
+     swap_red_blue: bool,
+@@ -227,6 +275,10 @@ impl FrameHandle {
+         self.snapshot_requests.lock().unwrap().push((scanout, path));
+     }
+ 
++    pub fn has_pending_snapshot(&self, scanout: usize) -> bool {
++        self.snapshot_requests.lock().unwrap().iter().any(|(s, _)| *s == scanout)
++    }
++
+     /// Sends an event that is not about frames to the subscribers.
+     pub fn emit(&self, event: String) {
+         if let Some(sink) = self.events.lock().unwrap().as_ref() {
+@@ -244,8 +296,38 @@ impl SharedFrames {
+                 let _ = std::fs::remove_file(entry.path());
+             }
+         }
++        let use_shm = std::env::var_os("AVO_FRAMES_SHM").as_deref() == Some("1".as_ref());
++        let pid_marker = directory.join("shm-owner.pid");
++        if let Ok(text) = std::fs::read_to_string(&pid_marker) {
++            let mut parts = text.split_whitespace();
++            let old_pid = parts.next().and_then(|s| s.parse::<u32>().ok());
++            let max_gen = parts
++                .next()
++                .and_then(|s| s.parse::<u32>().ok())
++                .unwrap_or(64)
++                .clamp(64, 65536);
++            if let Some(old_pid) = old_pid
++                && old_pid != std::process::id()
++            {
++                let alive = unsafe { libc::kill(old_pid as libc::pid_t, 0) == 0 }
++                    || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM);
++                if !alive {
++                    for s in 0..MAX_SCANOUTS {
++                        for g in 1..=max_gen {
++                            if let Ok(c) = CString::new(format!("/gp-{old_pid}-{s}-{g}")) {
++                                unsafe { libc::shm_unlink(c.as_ptr()) };
++                            }
++                        }
++                    }
++                }
++            }
++        }
++        if use_shm {
++            let _ = std::fs::write(&pid_marker, format!("{} 64\n", std::process::id()));
++        }
+         Ok(SharedFrames {
+             directory: directory.to_path_buf(),
++            use_shm,
+             swap_red_blue,
+             surfaces: (0..MAX_SCANOUTS).map(|_| None).collect(),
+             failed: vec![None; MAX_SCANOUTS],
+@@ -285,8 +367,15 @@ impl SharedFrames {
+                 return false;
+             }
+             self.generation += 1;
++            if self.use_shm && self.generation > 64 && self.generation % 64 == 1 {
++                let ceiling = self.generation.next_multiple_of(64);
++                let _ = std::fs::write(
++                    self.directory.join("shm-owner.pid"),
++                    format!("{} {ceiling}\n", std::process::id()),
++                );
++            }
+             let path = self.directory.join(format!("scanout-{index}-{}.frames", self.generation));
+-            match Surface::create(path, self.generation, width, height, format) {
++            match Surface::create(path, index, self.generation, width, height, format, self.use_shm) {
+                 Ok(surface) => {
+                     self.surfaces[index] = Some(surface);
+                     self.failed[index] = None;
+@@ -316,7 +405,7 @@ impl SharedFrames {
+             surface.width,
+             surface.height,
+             surface.width * 4,
+-            surface.path.display()
++            surface.backing.announce_target()
+         );
+         self.layouts.lock().unwrap()[index] = Some(event.clone());
+         self.emit(event);
+diff --git a/engine/hvf/vmm/src/machine.rs b/engine/hvf/vmm/src/machine.rs
+index 05e279a..46f3852 100644
+--- a/engine/hvf/vmm/src/machine.rs
++++ b/engine/hvf/vmm/src/machine.rs
+@@ -85,6 +85,9 @@ pub enum Stop {
+ 
+ impl Machine {
+     pub fn new(cpus: usize, memory_mib: usize, serial: Box<dyn Write + Send>) -> Result<Machine, String> {
++        if cpus == 0 || cpus > 256 {
++            return Err(format!("invalid vCPU count {cpus} (must be 1..=256)"));
++        }
+         let vm = Vm::new(None).map_err(|e| e.to_string())?;
+         let (dist_align, redist_align) = Vm::gic_alignment().map_err(|e| e.to_string())?;
+         if GIC_DIST % dist_align != 0 || GIC_REDIST % redist_align != 0 {
+@@ -94,6 +97,14 @@ impl Machine {
+         if GIC_REDIST + gic.redistributor_region_size > 0x1000_0000 {
+             return Err(format!("unexpected GIC redistributor region size {:#x}", gic.redistributor_region_size));
+         }
++        if gic.redistributor_size > 0
++            && (cpus as u64).saturating_mul(gic.redistributor_size) > gic.redistributor_region_size
++        {
++            return Err(format!(
++                "GIC redistributor region fits at most {} vCPUs (asked for {cpus})",
++                gic.redistributor_region_size / gic.redistributor_size
++            ));
++        }
+         let ram = GuestRegion::new(RAM_BASE, memory_mib * 1024 * 1024).map_err(|e| e.to_string())?;
+         vm.map(&ram, Protection::RWX).map_err(|e| e.to_string())?;
+         let memory = Arc::new(GuestMemory::new(ram));
+@@ -193,10 +204,11 @@ impl Machine {
+         fdt.prop("#address-cells", Value::U32(1));
+         fdt.prop("#size-cells", Value::U32(0));
+         for cpu in 0..self.cpus {
+-            fdt.begin(&format!("cpu@{cpu}"));
++            let aff = cpu_mpidr_affinity(cpu) as u32;
++            fdt.begin(&format!("cpu@{aff:x}"));
+             fdt.prop("device_type", Value::Str("cpu"));
+             fdt.prop("compatible", Value::Str("arm,arm-v8"));
+-            fdt.prop("reg", Value::U32(cpu as u32));
++            fdt.prop("reg", Value::U32(aff));
+             fdt.prop("enable-method", Value::Str("psci"));
+             fdt.end();
+         }
+@@ -495,11 +507,17 @@ impl Running {
+     }
+ 
+     fn vcpu_thread(self: Arc<Self>, index: usize, mut seat: Seat<'static>) -> Result<(), String> {
++        // Schedule active vCPU threads on Apple Silicon Super/Performance cores
++        // with zero timer coalescing, matching interactive desktop responsiveness.
++        unsafe { libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE, 0) };
+         let vcpu = Vcpu::new(&self.vm).map_err(|e| e.to_string())?;
+         // CNTVCT = host counter - offset; a pause adds what the guest did not see.
+         let offset = vcpu.vtimer_offset().map_err(|e| e.to_string())?;
+         // Affinity must be final before any vCPU runs (Hypervisor.framework GIC).
+-        vcpu.set_sys_reg(hvf::HV_SYS_REG_MPIDR_EL1, 1 << 31 | index as u64).map_err(|e| e.to_string())?;
++        // Group up to 16 vCPUs per Aff1 cluster so Aff0 always stays in 0..15
++        // for GICv3's 16-bit ICC_SGI1R_EL1 TargetList.
++        vcpu.set_sys_reg(hvf::HV_SYS_REG_MPIDR_EL1, (1 << 31) | cpu_mpidr_affinity(index))
++            .map_err(|e| e.to_string())?;
+         if let Some(&midr) = self.midr.get(index) {
+             // Not worth a machine that never starts: the vCPU stays the Mac's core.
+             if let Err(e) = vcpu.set_sys_reg(hvf::HV_SYS_REG_MIDR_EL1, midr as u64) {
+@@ -668,7 +686,9 @@ impl Running {
+             PSCI_MIGRATE_INFO_TYPE => Psci::Return(2),
+             PSCI_CPU_OFF => Psci::Off,
+             PSCI_CPU_ON | PSCI_CPU_ON_32 => {
+-                let target = (x(1)? & 0xff) as usize;
++                let Some(target) = mpidr_affinity_to_cpu(x(1)?) else {
++                    return Ok(Psci::Return(-2));
++                };
+                 let (entry, context) = (x(2)?, x(3)?);
+                 let mut power = self.power.lock().unwrap();
+                 if target >= self.cpus {
+@@ -682,7 +702,9 @@ impl Running {
+                 }
+             }
+             PSCI_AFFINITY_INFO | PSCI_AFFINITY_INFO_32 => {
+-                let target = (x(1)? & 0xff) as usize;
++                let Some(target) = mpidr_affinity_to_cpu(x(1)?) else {
++                    return Ok(Psci::Return(-2));
++                };
+                 let power = self.power.lock().unwrap();
+                 match power.on.get(target) {
+                     Some(true) => Psci::Return(0),
+@@ -719,6 +741,21 @@ fn ticks_to_duration(ticks: u64) -> Duration {
+     Duration::from_nanos(ticks.saturating_mul(125) / 3)
+ }
+ 
++/// Encodes `index` into ARMv8 GICv3 MPIDR affinity bits [23:0]: 16 vCPUs per
++/// Aff1 cluster (`Aff0 = index & 0xf`, `Aff1 = index >> 4`) so every vCPU is
++/// addressable by GICv3's 16-bit `ICC_SGI1R_EL1` TargetList.
++pub(crate) const fn cpu_mpidr_affinity(index: usize) -> u64 {
++    (((index >> 4) as u64) << 8) | ((index & 0xf) as u64)
++}
++
++/// Decodes a PSCI `target_cpu` MPIDR affinity argument back into a vCPU index.
++pub(crate) const fn mpidr_affinity_to_cpu(mpidr: u64) -> Option<usize> {
++    if (mpidr & !0x0000_ffff) != 0 || (mpidr & 0xff) >= 16 {
++        return None;
++    }
++    Some((((mpidr >> 8) & 0xff) as usize) * 16 + ((mpidr & 0xf) as usize))
++}
++
+ #[cfg(test)]
+ mod pause_tests {
+     use super::*;
+@@ -843,6 +880,39 @@ mod pause_tests {
+         assert_eq!([seen[0].1, seen[1].1], [0x410f_d801, 0x410f_d821]);
+         // As many cores as vCPUs, or none.
+         let mut two = Machine::new(2, 256, Box::new(std::io::sink())).unwrap();
+-        assert!(two.present_cpu(Clusters::parse("8x410fd801@300000-2265600").unwrap()).is_err());
++        assert!(two.present_cpu(Clusters::parse("8x410fd801@300000-2000000").unwrap()).is_err());
++    }
++
++    #[test]
++    fn gicv3_mpidr_affinity_encodes_multi_cluster_vcpus_without_aliasing() {
++        for cpu in 0..=255 {
++            let aff = cpu_mpidr_affinity(cpu);
++            assert!((aff & 0xff) < 16, "Aff0 must fit 16-bit GICv3 SGI TargetList");
++            assert_eq!(mpidr_affinity_to_cpu(aff), Some(cpu));
++        }
++        assert_eq!(cpu_mpidr_affinity(0), 0x0);
++        assert_eq!(cpu_mpidr_affinity(15), 0xf);
++        assert_eq!(cpu_mpidr_affinity(16), 0x100);
++        assert_eq!(cpu_mpidr_affinity(31), 0x10f);
++        assert_eq!(cpu_mpidr_affinity(32), 0x200);
++        // Reject invalid Aff0 >= 16 or non-zero Aff2/Aff3/reserved bits instead of aliasing to CPU 0.
++        for bad in [0x10, 0xff, 0x110, 1 << 16, 1 << 24, 1u64 << 32] {
++            assert_eq!(mpidr_affinity_to_cpu(bad), None, "{bad:#x}");
++        }
++        assert!(Machine::new(0, 256, Box::new(std::io::sink())).is_err());
++        assert!(Machine::new(257, 256, Box::new(std::io::sink())).is_err());
++
++        // Boot an 18-vCPU VM on Hypervisor.framework GICv3 and bring up vCPU 17 (Aff1=1, Aff0=1 = 0x101) via PSCI_CPU_ON.
++        let _vm = ONE_VM.lock().unwrap_or_else(|e| e.into_inner());
++        let machine = Machine::new(18, 256, Box::new(std::io::sink())).unwrap();
++        let mut guest = GUEST;
++        guest[3] = 0xd280_2021; // movz x1, #0x101 (vCPU 17 MPIDR affinity)
++        guest[10] = 0xd538_00b7; // mrs x23, mpidr_el1
++        let (probe, runner) = start(machine, &guest, Duration::from_millis(500));
++        assert_eq!(runner.join().unwrap(), Ok(Stop::Timeout));
++        let seen = *probe.seen.lock().unwrap();
++        assert!(seen.iter().all(|cpu| cpu.0 > 0), "vCPU 0 and vCPU 17 both ran: {seen:?}");
++        assert_eq!(seen[0].1 & 0x00ff_ffff, 0x0);
++        assert_eq!(seen[1].1 & 0x00ff_ffff, 0x101);
+     }
+ }
+diff --git a/engine/hvf/vmm/src/pause.rs b/engine/hvf/vmm/src/pause.rs
+index 0605b1f..8e338cd 100644
+--- a/engine/hvf/vmm/src/pause.rs
++++ b/engine/hvf/vmm/src/pause.rs
+@@ -202,7 +202,7 @@ impl Seat<'_> {
+     /// looked for on every run: the kick that comes with it is lost on a vCPU
+     /// that is handling an exit at the time (an MMIO or WFI loop).
+     pub fn before_run(&mut self, stopping: &AtomicBool) -> Pass {
+-        if self.in_guest && !self.gate.requested.load(Ordering::SeqCst) && !stopping.load(Ordering::SeqCst) {
++        if self.in_guest && !self.gate.requested.load(Ordering::Acquire) && !stopping.load(Ordering::Acquire) {
+             return Pass::Run;
+         }
+         let gate = self.gate;
+diff --git a/engine/hvf/vmm/src/pci.rs b/engine/hvf/vmm/src/pci.rs
+index b0a006c..2d026be 100644
+--- a/engine/hvf/vmm/src/pci.rs
++++ b/engine/hvf/vmm/src/pci.rs
+@@ -179,11 +179,16 @@ struct BarMapping {
+ pub struct PciRoot {
+     slots: Vec<[Option<Arc<Mutex<Slot>>>; 8]>,
+     mappings: RwLock<Vec<BarMapping>>,
++    has_overlap: std::sync::atomic::AtomicBool,
+ }
+ 
+ impl PciRoot {
+     pub fn new() -> PciRoot {
+-        PciRoot { slots: (0..MAX_DEVICES).map(|_| Default::default()).collect(), mappings: RwLock::new(Vec::new()) }
++        PciRoot {
++            slots: (0..MAX_DEVICES).map(|_| Default::default()).collect(),
++            mappings: RwLock::new(Vec::new()),
++            has_overlap: std::sync::atomic::AtomicBool::new(false),
++        }
+     }
+ 
+     /// Adds functions 0, 1, ... of the next free device number (device 0 is
+@@ -223,6 +228,11 @@ impl PciRoot {
+                     mappings.push(BarMapping { base, size, at, bar });
+                 }
+             }
++            mappings.sort_unstable_by_key(|m| m.base);
++            let overlap = mappings
++                .windows(2)
++                .any(|w| w[0].base.saturating_add(w[0].size) > w[1].base);
++            self.has_overlap.store(overlap, std::sync::atomic::Ordering::Release);
+         }
+         // 64-bit BARs map host memory into the guest at their base, so the
+         // function hears every change. The OS writes the two halves one at a
+@@ -245,51 +255,72 @@ impl PciRoot {
+         }
+     }
+ 
+-    fn config_access(&self, offset: u64, data: &mut [u8], write: bool) {
++    fn config_read(&self, offset: u64, data: &mut [u8]) {
+         let bus = (offset >> 16) & 0xff;
+         let device = ((offset >> 11) & 0x1f) as usize;
+         let function = ((offset >> 8) & 0x7) as usize;
+         let register = (offset & 0xff) as usize;
+-        let slot = if bus == 0 { self.slots[device][function].as_ref() } else { None };
++        let slot = if bus == 0 { self.slots.get(device).and_then(|d| d.get(function)).and_then(Option::as_ref) } else { None };
+         let Some(slot) = slot else {
+-            if !write {
+-                data.fill(0xff);
+-            }
++            data.fill(0xff);
+             return;
+         };
++        let guard = slot.lock().unwrap();
++        let reg = register / 4;
++        let within = register % 4;
++        let value = guard.config.read(reg).to_le_bytes();
++        let len = data.len().min(4 - within);
++        data[..len].copy_from_slice(&value[within..within + len]);
++    }
++
++    fn config_write(&self, offset: u64, data: &[u8]) {
++        let bus = (offset >> 16) & 0xff;
++        let device = ((offset >> 11) & 0x1f) as usize;
++        let function = ((offset >> 8) & 0x7) as usize;
++        let register = (offset & 0xff) as usize;
++        let slot = if bus == 0 { self.slots.get(device).and_then(|d| d.get(function)).and_then(Option::as_ref) } else { None };
++        let Some(slot) = slot else { return };
+         let mut guard = slot.lock().unwrap();
+         let reg = register / 4;
+         let within = register % 4;
+-        if write {
+-            guard.config.write(reg, within, data);
+-            if reg == 1 || (4..10).contains(&reg) {
+-                self.remap(DevFn { device, function }, &mut guard);
+-            }
+-        } else {
+-            let value = guard.config.read(reg).to_le_bytes();
+-            let len = data.len().min(4 - within);
+-            data[..len].copy_from_slice(&value[within..within + len]);
++        guard.config.write(reg, within, data);
++        if reg == 1 || (4..10).contains(&reg) {
++            self.remap(DevFn { device, function }, &mut guard);
+         }
+     }
+ 
+-    fn bar_access(&self, address: u64, data: &mut [u8], write: bool) {
+-        let mapping = {
+-            let mappings = self.mappings.read().unwrap();
+-            mappings.iter().find(|m| address >= m.base && address + data.len() as u64 <= m.base + m.size).copied()
+-        };
+-        let Some(mapping) = mapping else {
+-            if !write {
+-                data.fill(0);
+-            }
++    #[inline]
++    fn find_mapping(&self, address: u64, len: usize) -> Option<BarMapping> {
++        let end = address.checked_add(len as u64)?;
++        let mappings = self.mappings.read().unwrap();
++        if !self.has_overlap.load(std::sync::atomic::Ordering::Acquire) {
++            let idx = mappings.partition_point(|m| m.base <= address);
++            let m = *mappings.get(idx.checked_sub(1)?)?;
++            return (end <= m.base.saturating_add(m.size)).then_some(m);
++        }
++        // Transient multi-write 64-bit BAR updates can briefly overlap two BARs:
++        // preserve exact linear-match semantics until the guest finishes placement.
++        mappings
++            .iter()
++            .copied()
++            .find(|m| address >= m.base && end <= m.base.saturating_add(m.size))
++    }
++
++    fn bar_read(&self, address: u64, data: &mut [u8]) {
++        let Some(mapping) = self.find_mapping(address, data.len()) else {
++            data.fill(0);
+             return;
+         };
+         let slot = self.slots[mapping.at.device][mapping.at.function].as_ref().unwrap();
+         let mut guard = slot.lock().unwrap();
+-        if write {
+-            guard.function.bar_write(mapping.bar, address - mapping.base, data);
+-        } else {
+-            guard.function.bar_read(mapping.bar, address - mapping.base, data);
+-        }
++        guard.function.bar_read(mapping.bar, address - mapping.base, data);
++    }
++
++    fn bar_write(&self, address: u64, data: &[u8]) {
++        let Some(mapping) = self.find_mapping(address, data.len()) else { return };
++        let slot = self.slots[mapping.at.device][mapping.at.function].as_ref().unwrap();
++        let mut guard = slot.lock().unwrap();
++        guard.function.bar_write(mapping.bar, address - mapping.base, data);
+     }
+ }
+ 
+@@ -298,12 +329,11 @@ pub struct PciConfigWindow(pub Arc<PciRoot>);
+ 
+ impl MmioHandler for PciConfigWindow {
+     fn read(&self, offset: u64, data: &mut [u8]) {
+-        self.0.config_access(offset, data, false);
++        self.0.config_read(offset, data);
+     }
+ 
+     fn write(&self, offset: u64, data: &[u8]) {
+-        let mut copy = data.to_vec();
+-        self.0.config_access(offset, &mut copy, true);
++        self.0.config_write(offset, data);
+     }
+ }
+ 
+@@ -312,12 +342,11 @@ pub struct PciMemoryWindow(pub Arc<PciRoot>);
+ 
+ impl MmioHandler for PciMemoryWindow {
+     fn read(&self, offset: u64, data: &mut [u8]) {
+-        self.0.bar_access(MEM_BASE + offset, data, false);
++        self.0.bar_read(MEM_BASE + offset, data);
+     }
+ 
+     fn write(&self, offset: u64, data: &[u8]) {
+-        let mut copy = data.to_vec();
+-        self.0.bar_access(MEM_BASE + offset, &mut copy, true);
++        self.0.bar_write(MEM_BASE + offset, data);
+     }
+ }
+ 
+@@ -327,12 +356,11 @@ pub struct PciMemory64Window(pub Arc<PciRoot>);
+ 
+ impl MmioHandler for PciMemory64Window {
+     fn read(&self, offset: u64, data: &mut [u8]) {
+-        self.0.bar_access(MEM64_BASE + offset, data, false);
++        self.0.bar_read(MEM64_BASE + offset, data);
+     }
+ 
+     fn write(&self, offset: u64, data: &[u8]) {
+-        let mut copy = data.to_vec();
+-        self.0.bar_access(MEM64_BASE + offset, &mut copy, true);
++        self.0.bar_write(MEM64_BASE + offset, data);
+     }
+ }
+ 
+@@ -483,4 +511,40 @@ mod tests {
+         window.write(cam(1, 0x04), &[0x06, 0x00]);
+         assert_eq!(moves.lock().unwrap().len(), 2, "0x1_0000_0000 is outside the 64-bit window");
+     }
++
++    #[test]
++    fn transient_overlapping_bars_preserve_outer_lookup_then_restore_fast_path() {
++        let mut root = PciRoot::new();
++        let mut cfg1 = ConfigSpace::new(0x1af4, 0x1041, 0x020000, 1, (0x1af4, 0x40));
++        cfg1.add_bar(0, Bar { size: 0x1_0000, prefetchable: false });
++        let mut cfg2 = ConfigSpace::new(0x1af4, 0x1042, 0x018000, 1, (0x1af4, 0x40));
++        cfg2.add_bar(0, Bar { size: 0x4000, prefetchable: false });
++        root.add_device(vec![Slot { config: cfg1, function: Box::new(Echo(vec![0x11; 0x1_0000])) }]);
++        root.add_device(vec![Slot { config: cfg2, function: Box::new(Echo(vec![0x22; 0x4000])) }]);
++        let root = Arc::new(root);
++        let cfg = PciConfigWindow(root.clone());
++        let mem = PciMemoryWindow(root.clone());
++
++        // Place BAR1 at 0x0201_0000..0x0202_0000 and transiently overlap BAR2 at 0x0201_4000..0x0201_8000.
++        cfg.write(cam(1, 0x10), &0x0201_0000u32.to_le_bytes());
++        cfg.write(cam(1, 0x04), &[0x06, 0x00]);
++        cfg.write(cam(2, 0x10), &0x0201_4000u32.to_le_bytes());
++        cfg.write(cam(2, 0x04), &[0x06, 0x00]);
++        assert!(root.has_overlap.load(std::sync::atomic::Ordering::Acquire));
++
++        // Tail of outer BAR1 (0x0201_c000, past BAR2's base!) still decodes to device 1.
++        let mut tail = [0u8; 4];
++        mem.read(0x1_c000, &mut tail);
++        assert_eq!(tail, [0x11; 4]);
++
++        // Move BAR2 to non-overlapping 0x0202_0000: fast binary-search path resumes.
++        cfg.write(cam(2, 0x10), &0x0202_0000u32.to_le_bytes());
++        assert!(!root.has_overlap.load(std::sync::atomic::Ordering::Acquire));
++        let mut b1 = [0u8; 4];
++        let mut b2 = [0u8; 4];
++        mem.read(0x1_c000, &mut b1);
++        mem.read(0x2_0000, &mut b2);
++        assert_eq!(b1, [0x11; 4]);
++        assert_eq!(b2, [0x22; 4]);
++    }
+ }
+diff --git a/engine/hvf/vmm/src/virtio/balloon.rs b/engine/hvf/vmm/src/virtio/balloon.rs
+index 5e4bb23..b9f8479 100644
+--- a/engine/hvf/vmm/src/virtio/balloon.rs
++++ b/engine/hvf/vmm/src/virtio/balloon.rs
+@@ -126,13 +126,12 @@ impl VirtioDevice for Balloon {
+         let Some(active) = self.active.as_mut() else {
+             return;
+         };
+-        for _ in 0..128 {
+-            let Some(chain) = active.queues[queue].pop(&active.memory) else {
+-                break;
+-            };
++        while let Some(chain) = active.queues[queue].pop(&active.memory) {
+             if queue == 2 {
+                 if FEATURES.load(Ordering::Acquire) & (1 << 5) != 0 {
+                     // Linux retains these free pages until completion. Never reclaim rounded-out ranges.
++                    // Coalesce adjacent descriptors into single contiguous spans to minimize Stage-2 TLB shootdowns.
++                    let mut span: Option<(u64, u64)> = None;
+                     for d in chain.writable() {
+                         if valid_report(
+                             active.memory.base(),
+@@ -140,13 +139,30 @@ impl VirtioDevice for Balloon {
+                             d.address,
+                             d.len as u64,
+                         ) {
+-                            if let Ok(bytes) =
+-                                unsafe { active.memory.reclaim(d.address, d.len as usize) }
+-                            {
+-                                RECLAIMED.fetch_add(bytes as u64, Ordering::Relaxed);
++                            match span {
++                                Some((start, len))
++                                    if start.checked_add(len) == Some(d.address)
++                                        && len + d.len as u64 <= 64 << 20 =>
++                                {
++                                    span = Some((start, len + d.len as u64));
++                                }
++                                Some((start, len)) => {
++                                    if let Ok(bytes) =
++                                        unsafe { active.memory.reclaim(start, len as usize) }
++                                    {
++                                        RECLAIMED.fetch_add(bytes as u64, Ordering::Relaxed);
++                                    }
++                                    span = Some((d.address, d.len as u64));
++                                }
++                                None => span = Some((d.address, d.len as u64)),
+                             }
+                         }
+                     }
++                    if let Some((start, len)) = span
++                        && let Ok(bytes) = unsafe { active.memory.reclaim(start, len as usize) }
++                    {
++                        RECLAIMED.fetch_add(bytes as u64, Ordering::Relaxed);
++                    }
+                 }
+             } else if chain.readable_len() <= 4096
+                 && let Some(data) = chain.read_all(&active.memory)
+diff --git a/engine/hvf/vmm/src/virtio/block.rs b/engine/hvf/vmm/src/virtio/block.rs
+index b198f2d..b4ce928 100644
+--- a/engine/hvf/vmm/src/virtio/block.rs
++++ b/engine/hvf/vmm/src/virtio/block.rs
+@@ -1,20 +1,33 @@
+-//! virtio-blk (virtio 1.2 §5.2) over a [`Disk`].
++//! virtio-blk (virtio 1.2 §5.2) over a [`Disk`], with a dedicated serial
++//! worker thread and direct zero-copy GuestMemory DMA.
+ 
+ use super::queue::{Chain, Queue};
+-use super::{Active, Interrupt, TYPE_BLOCK, VirtioDevice};
++use super::{Interrupt, TYPE_BLOCK, VirtioDevice};
+ use crate::disk::{Disk, SECTOR};
+ use crate::memory::GuestMemory;
+-use std::sync::Arc;
++use std::io::{IoSlice, IoSliceMut};
++use std::sync::{Arc, Condvar, Mutex};
++use std::thread::JoinHandle;
+ 
+ const F_SEG_MAX: u64 = 1 << 2;
+ const F_RO: u64 = 1 << 5;
+ const F_BLK_SIZE: u64 = 1 << 6;
+ const F_FLUSH: u64 = 1 << 9;
++const F_TOPOLOGY: u64 = 1 << 10;
++const F_DISCARD: u64 = 1 << 13;
++const F_WRITE_ZEROES: u64 = 1 << 14;
+ 
+ const T_IN: u32 = 0;
+ const T_OUT: u32 = 1;
+ const T_FLUSH: u32 = 4;
+ const T_GET_ID: u32 = 8;
++const T_DISCARD: u32 = 11;
++const T_WRITE_ZEROES: u32 = 13;
++
++const WRITE_ZEROES_FLAG_UNMAP: u32 = 1;
++const MAX_DISCARD_WRITE_ZEROES_SECTORS: u32 = 2_097_152; // 1 GiB per segment
++const MAX_DISCARD_WRITE_ZEROES_SEG: u32 = 32;
++const DISCARD_SECTOR_ALIGNMENT: u32 = 8; // 4096-byte APFS block alignment
+ 
+ const S_OK: u8 = 0;
+ const S_IOERR: u8 = 1;
+@@ -22,73 +35,200 @@ const S_UNSUPP: u8 = 2;
+ 
+ const SEG_MAX: u32 = 126;
+ 
+-/// Reads and writes go between guest memory and the disk through a buffer
+-/// of at most this many bytes: their lengths are the guest's. Real requests
+-/// are far smaller (Linux sends at most 1280 KiB by default) and still take
+-/// one disk call.
++/// Reads and writes go between guest memory and the disk in chunks of at most
++/// this many bytes: their lengths are the guest's. Real requests are far
++/// smaller (Linux sends at most 1280 KiB by default) and take one disk call.
+ const CHUNK: usize = 16 << 20;
+ 
++struct Activation {
++    generation: u64,
++    memory: Arc<GuestMemory>,
++    queue: Queue,
++    interrupt: Interrupt,
++}
++
++#[derive(Default)]
++struct SharedState {
++    generation: u64,
++    pending: bool,
++    in_flight: bool,
++    reset_requested: bool,
++    drain_before_stop: bool,
++    shutdown: bool,
++    new_activation: Option<Activation>,
++}
++
++struct WorkerSync {
++    state: Mutex<SharedState>,
++    wake: Condvar,
++    idle: Condvar,
++}
++
+ pub struct Block {
+-    disk: Box<dyn Disk>,
++    disk: Arc<dyn Disk>,
+     id: String,
+-    active: Option<Active>,
++    sync: Arc<WorkerSync>,
++    worker: Option<JoinHandle<()>>,
+ }
+ 
+ impl Block {
+     pub fn new(disk: Box<dyn Disk>, id: &str) -> Block {
+-        Block { disk, id: id.to_string(), active: None }
++        let disk: Arc<dyn Disk> = Arc::from(disk);
++        let sync = Arc::new(WorkerSync {
++            state: Mutex::new(SharedState::default()),
++            wake: Condvar::new(),
++            idle: Condvar::new(),
++        });
++        Block { disk, id: id.to_string(), sync, worker: None }
+     }
+ 
+-    /// The byte offset of `len` bytes at `sector`, if all of them are on
+-    /// the disk. Both come from the guest, so nothing here may wrap.
+-    fn extent(&self, sector: u64, len: usize) -> Option<u64> {
+-        let offset = sector.checked_mul(SECTOR)?;
+-        let end = offset.checked_add(len as u64)?;
+-        (end <= self.disk.size()).then_some(offset)
++    fn ensure_worker(&mut self) {
++        if self.worker.is_some() {
++            return;
++        }
++        let disk = self.disk.clone();
++        let id = self.id.clone();
++        let sync = self.sync.clone();
++        let handle = std::thread::Builder::new()
++            .name(format!("block-{id}"))
++            .spawn(move || {
++                unsafe {
++                    libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE, 0);
++                }
++                worker_loop(disk, id, sync);
++            })
++            .expect("spawn virtio-blk worker");
++        self.worker = Some(handle);
+     }
+ 
++    #[cfg(test)]
+     fn handle(&self, memory: &GuestMemory, chain: &Chain) -> u32 {
+-        // Layout: 16-byte header (readable), data, 1-byte status (writable, last).
+-        let Some(status) = chain.descriptors.last().filter(|d| d.write && d.len >= 1).copied() else {
+-            return 0;
+-        };
+-        // Saturates where it would wrap, to an address no write accepts.
+-        let status_address = status.address.saturating_add(status.len as u64 - 1);
+-        let mut header = [0u8; 16];
+-        let readable: Vec<_> = chain.readable().copied().collect();
+-        if !read_bytes(memory, &readable, 0, &mut header) {
+-            memory.write(status_address, &[S_IOERR]);
+-            return 1;
+-        }
+-        let kind = u32::from_le_bytes(header[0..4].try_into().unwrap());
+-        let sector = u64::from_le_bytes(header[8..16].try_into().unwrap());
+-
+-        // Data buffers: writable ones before the status byte, or readable ones after the header.
+-        let mut data_in: Vec<(u64, usize)> = Vec::new();
+-        for (i, d) in chain.descriptors.iter().enumerate() {
+-            if d.write {
+-                let last = i == chain.descriptors.len() - 1;
+-                let len = if last { d.len as usize - 1 } else { d.len as usize };
+-                if len > 0 {
+-                    data_in.push((d.address, len));
+-                }
++        let mut scratch = Vec::new();
++        execute_request(self.disk.as_ref(), &self.id, memory, chain, &mut scratch)
++    }
++}
++
++fn extent(disk_size: u64, sector: u64, len: usize) -> Option<u64> {
++    let offset = sector.checked_mul(SECTOR)?;
++    let end = offset.checked_add(len as u64)?;
++    (end <= disk_size).then_some(offset)
++}
++
++/// Coalesces adjacent guest physical segments so contiguous scatter-gather
++/// lists transfer directly to/from GuestMemory with zero intermediate copy.
++fn coalesce_contiguous(segments: &[(u64, usize)]) -> Option<(u64, usize)> {
++    let &(first_addr, first_len) = segments.first()?;
++    let mut end = first_addr.checked_add(first_len as u64)?;
++    for &(addr, len) in &segments[1..] {
++        if addr != end {
++            return None;
++        }
++        end = end.checked_add(len as u64)?;
++    }
++    Some((first_addr, (end - first_addr) as usize))
++}
++
++fn execute_request(
++    disk: &dyn Disk,
++    device_id: &str,
++    memory: &GuestMemory,
++    chain: &Chain,
++    scratch: &mut Vec<u8>,
++) -> u32 {
++    // Layout: 16-byte header (readable), data, 1-byte status (writable, last).
++    let Some(status) = chain.descriptors.last().filter(|d| d.write && d.len >= 1).copied() else {
++        return 0;
++    };
++    let status_address = status.address.saturating_add(status.len as u64 - 1);
++    let mut header = [0u8; 16];
++    let readable: Vec<_> = chain.readable().copied().collect();
++    if !read_bytes(memory, &readable, 0, &mut header) {
++        memory.write(status_address, &[S_IOERR]);
++        return 1;
++    }
++    let kind = u32::from_le_bytes(header[0..4].try_into().unwrap());
++    let sector = u64::from_le_bytes(header[8..16].try_into().unwrap());
++
++    let mut data_in: Vec<(u64, usize)> = Vec::with_capacity(chain.descriptors.len());
++    for (i, d) in chain.descriptors.iter().enumerate() {
++        if d.write {
++            let last = i == chain.descriptors.len() - 1;
++            let len = if last { d.len as usize - 1 } else { d.len as usize };
++            if len > 0 {
++                data_in.push((d.address, len));
+             }
+         }
++    }
+ 
+-        let (code, written) = match kind {
+-            T_IN => {
+-                let total: usize = data_in.iter().map(|(_, l)| l).sum();
+-                match self.extent(sector, total) {
+-                    None => (S_IOERR, 0),
+-                    Some(offset) => {
+-                        let mut buffer = vec![0u8; total.min(CHUNK)];
++    let (code, written) = match kind {
++        T_IN => {
++            let total: usize = data_in.iter().map(|(_, l)| l).sum();
++            match extent(disk.size(), sector, total) {
++                None => (S_IOERR, 0),
++                Some(_) if total == 0 => (S_OK, 0),
++                Some(offset) => {
++                    let all_in_ram = data_in.iter().all(|&(a, l)| memory.host_ptr(a, l).is_some());
++                    if !all_in_ram {
++                        (S_IOERR, 0)
++                    } else if let Some((base_addr, contiguous_len)) = coalesce_contiguous(&data_in)
++                        && let Some(host_ptr) = memory.host_ptr(base_addr, contiguous_len)
++                    {
++                        // Fast path: read directly from disk into contiguous guest RAM (zero copy).
+                         let mut done = 0;
+                         loop {
+                             let n = (total - done).min(CHUNK);
+-                            if self.disk.read_at(&mut buffer[..n], offset + done as u64).is_err() {
++                            let dst = unsafe { std::slice::from_raw_parts_mut(host_ptr.add(done), n) };
++                            if disk.read_at(dst, offset + done as u64).is_err() {
+                                 break (S_IOERR, 0);
+                             }
+-                            write_bytes(memory, &data_in, done, &buffer[..n]);
++                            done += n;
++                            if done == total {
++                                break (S_OK, total as u32);
++                            }
++                        }
++                    } else if disk.supports_vectored_io() {
++                        // Zero-copy scatter-gather preadv directly into non-contiguous GuestMemory pages.
++                        let mut seg_idx = 0usize;
++                        let mut seg_off = 0usize;
++                        let mut done = 0usize;
++                        loop {
++                            let budget = (total - done).min(CHUNK);
++                            let mut rem = budget;
++                            let mut slices: Vec<IoSliceMut<'_>> = Vec::with_capacity(data_in.len() - seg_idx);
++                            while rem > 0 && seg_idx < data_in.len() {
++                                let (addr, len) = data_in[seg_idx];
++                                let avail = len - seg_off;
++                                let take = avail.min(rem);
++                                let ptr = memory.host_ptr(addr + seg_off as u64, take).unwrap();
++                                slices.push(IoSliceMut::new(unsafe { std::slice::from_raw_parts_mut(ptr, take) }));
++                                rem -= take;
++                                if take == avail {
++                                    seg_idx += 1;
++                                    seg_off = 0;
++                                } else {
++                                    seg_off += take;
++                                }
++                            }
++                            if disk.read_vectored_at(&mut slices, offset + done as u64).is_err() {
++                                break (S_IOERR, 0);
++                            }
++                            done += budget;
++                            if done == total {
++                                break (S_OK, total as u32);
++                            }
++                        }
++                    } else {
++                        let cap = total.min(CHUNK);
++                        if scratch.len() < cap {
++                            scratch.resize(cap, 0);
++                        }
++                        let mut done = 0;
++                        loop {
++                            let n = (total - done).min(CHUNK);
++                            if disk.read_at(&mut scratch[..n], offset + done as u64).is_err() {
++                                break (S_IOERR, 0);
++                            }
++                            write_bytes(memory, &data_in, done, &scratch[..n]);
+                             done += n;
+                             if done == total {
+                                 break (S_OK, total as u32);
+@@ -97,19 +237,82 @@ impl Block {
+                     }
+                 }
+             }
+-            T_OUT => {
+-                let total = chain.readable_len().saturating_sub(16);
+-                // All of it must be RAM before the first chunk reaches the
+-                // disk: a bad request fails whole, as when it was one piece.
+-                let in_ram = readable.iter().all(|d| memory.host_ptr(d.address, d.len as usize).is_some());
+-                match self.extent(sector, total) {
+-                    Some(offset) if in_ram && !self.disk.read_only() => {
+-                        let mut buffer = vec![0u8; total.min(CHUNK)];
++        }
++        T_OUT => {
++            let total = chain.readable_len().saturating_sub(16);
++            let in_ram = readable.iter().all(|d| memory.host_ptr(d.address, d.len as usize).is_some());
++            match extent(disk.size(), sector, total) {
++                Some(_) if in_ram && !disk.read_only() && total == 0 => (S_OK, 0),
++                Some(offset) if in_ram && !disk.read_only() => {
++                    // Build payload slices after the 16-byte header.
++                    let mut payload: Vec<(u64, usize)> = Vec::with_capacity(readable.len());
++                    let mut skip = 16usize;
++                    for d in &readable {
++                        let len = d.len as usize;
++                        if skip >= len {
++                            skip -= len;
++                            continue;
++                        }
++                        payload.push((d.address + skip as u64, len - skip));
++                        skip = 0;
++                    }
++                    if let Some((base_addr, contiguous_len)) = coalesce_contiguous(&payload)
++                        && let Some(host_ptr) = memory.host_ptr(base_addr, contiguous_len)
++                    {
++                        // Fast path: write directly from contiguous guest RAM to disk (zero copy).
+                         let mut done = 0;
+                         loop {
+                             let n = (total - done).min(CHUNK);
+-                            if !read_bytes(memory, &readable, 16 + done, &mut buffer[..n])
+-                                || self.disk.write_at(&buffer[..n], offset + done as u64).is_err()
++                            let src = unsafe { std::slice::from_raw_parts(host_ptr.add(done), n) };
++                            if disk.write_at(src, offset + done as u64).is_err() {
++                                break (S_IOERR, 0);
++                            }
++                            done += n;
++                            if done == total {
++                                break (S_OK, 0);
++                            }
++                        }
++                    } else if disk.supports_vectored_io() {
++                        // Zero-copy scatter-gather pwritev directly from non-contiguous GuestMemory pages.
++                        let mut seg_idx = 0usize;
++                        let mut seg_off = 0usize;
++                        let mut done = 0usize;
++                        loop {
++                            let budget = (total - done).min(CHUNK);
++                            let mut rem = budget;
++                            let mut slices: Vec<IoSlice<'_>> = Vec::with_capacity(payload.len() - seg_idx);
++                            while rem > 0 && seg_idx < payload.len() {
++                                let (addr, len) = payload[seg_idx];
++                                let avail = len - seg_off;
++                                let take = avail.min(rem);
++                                let ptr = memory.host_ptr(addr + seg_off as u64, take).unwrap();
++                                slices.push(IoSlice::new(unsafe { std::slice::from_raw_parts(ptr, take) }));
++                                rem -= take;
++                                if take == avail {
++                                    seg_idx += 1;
++                                    seg_off = 0;
++                                } else {
++                                    seg_off += take;
++                                }
++                            }
++                            if disk.write_vectored_at(&slices, offset + done as u64).is_err() {
++                                break (S_IOERR, 0);
++                            }
++                            done += budget;
++                            if done == total {
++                                break (S_OK, 0);
++                            }
++                        }
++                    } else {
++                        let cap = total.min(CHUNK);
++                        if scratch.len() < cap {
++                            scratch.resize(cap, 0);
++                        }
++                        let mut done = 0;
++                        loop {
++                            let n = (total - done).min(CHUNK);
++                            if !read_bytes(memory, &readable, 16 + done, &mut scratch[..n])
++                                || disk.write_at(&scratch[..n], offset + done as u64).is_err()
+                             {
+                                 break (S_IOERR, 0);
+                             }
+@@ -119,32 +322,151 @@ impl Block {
+                             }
+                         }
+                     }
+-                    _ => (S_IOERR, 0),
+                 }
++                _ => (S_IOERR, 0),
+             }
+-            T_FLUSH => match self.disk.flush() {
+-                Ok(()) => (S_OK, 0),
+-                Err(_) => (S_IOERR, 0),
+-            },
+-            T_GET_ID => {
+-                let mut id = [0u8; 20];
+-                let bytes = self.id.as_bytes();
+-                id[..bytes.len().min(20)].copy_from_slice(&bytes[..bytes.len().min(20)]);
+-                let mut at = 0;
+-                for (address, len) in &data_in {
+-                    let n = (*len).min(20 - at);
+-                    memory.write(*address, &id[at..at + n]);
+-                    at += n;
+-                    if at == 20 {
+-                        break;
++        }
++        T_FLUSH => match disk.flush() {
++            Ok(()) => (S_OK, 0),
++            Err(_) => (S_IOERR, 0),
++        },
++        T_DISCARD | T_WRITE_ZEROES => {
++            let payload_len = chain.readable_len().saturating_sub(16);
++            let max_bytes = (MAX_DISCARD_WRITE_ZEROES_SEG as usize) * 16;
++            if disk.read_only() || payload_len == 0 || payload_len % 16 != 0 || payload_len > max_bytes {
++                (S_IOERR, 0)
++            } else {
++                let mut raw = vec![0u8; payload_len];
++                if !read_bytes(memory, &readable, 16, &mut raw) {
++                    (S_IOERR, 0)
++                } else {
++                    let mut status_code = S_OK;
++                    for entry in raw.chunks_exact(16) {
++                        let seg_sector = u64::from_le_bytes(entry[0..8].try_into().unwrap());
++                        let num_sectors = u32::from_le_bytes(entry[8..12].try_into().unwrap()) as u64;
++                        let flags = u32::from_le_bytes(entry[12..16].try_into().unwrap());
++                        let valid_flags = if kind == T_DISCARD {
++                            flags == 0
++                        } else {
++                            (flags & !WRITE_ZEROES_FLAG_UNMAP) == 0
++                        };
++                        if !valid_flags {
++                            status_code = S_UNSUPP;
++                            break;
++                        }
++                        let Some(byte_len) = num_sectors.checked_mul(SECTOR) else {
++                            status_code = S_IOERR;
++                            break;
++                        };
++                        let Some(byte_off) = seg_sector.checked_mul(SECTOR) else {
++                            status_code = S_IOERR;
++                            break;
++                        };
++                        let Some(end) = byte_off.checked_add(byte_len) else {
++                            status_code = S_IOERR;
++                            break;
++                        };
++                        if end > disk.size() {
++                            status_code = S_IOERR;
++                            break;
++                        }
++                        let op = if kind == T_DISCARD {
++                            disk.discard(byte_off, byte_len)
++                        } else {
++                            disk.write_zeroes(byte_off, byte_len)
++                        };
++                        if op.is_err() {
++                            status_code = S_IOERR;
++                            break;
++                        }
+                     }
++                    (status_code, 0)
++                }
++            }
++        }
++        T_GET_ID => {
++            let mut id = [0u8; 20];
++            let bytes = device_id.as_bytes();
++            id[..bytes.len().min(20)].copy_from_slice(&bytes[..bytes.len().min(20)]);
++            let mut at = 0;
++            for (address, len) in &data_in {
++                let n = (*len).min(20 - at);
++                memory.write(*address, &id[at..at + n]);
++                at += n;
++                if at == 20 {
++                    break;
++                }
++            }
++            (S_OK, at as u32)
++        }
++        _ => (S_UNSUPP, 0),
++    };
++    memory.write(status_address, &[code]);
++    written + 1
++}
++
++fn worker_loop(disk: Arc<dyn Disk>, device_id: String, sync: Arc<WorkerSync>) {
++    let mut active: Option<Activation> = None;
++    let mut scratch: Vec<u8> = Vec::new();
++    loop {
++        let current_gen = {
++            let mut state = sync.state.lock().unwrap();
++            loop {
++                if let Some(next) = state.new_activation.take() {
++                    active = Some(next);
++                }
++                if state.reset_requested {
++                    active = None;
++                    state.pending = false;
++                    state.in_flight = false;
++                    state.reset_requested = false;
++                    sync.idle.notify_all();
++                }
++                if active.is_some() && (state.pending || state.drain_before_stop) {
++                    state.pending = false;
++                    state.in_flight = true;
++                    break state.generation;
++                }
++                if state.drain_before_stop {
++                    state.in_flight = false;
++                    state.drain_before_stop = false;
++                    sync.idle.notify_all();
+                 }
+-                (S_OK, at as u32)
++                if state.shutdown {
++                    state.in_flight = false;
++                    sync.idle.notify_all();
++                    return;
++                }
++                state.in_flight = false;
++                sync.idle.notify_all();
++                state = sync.wake.wait(state).unwrap();
+             }
+-            _ => (S_UNSUPP, 0),
+         };
+-        memory.write(status_address, &[code]);
+-        written + 1
++
++        // Process available descriptors without holding any lock across disk I/O or flush.
++        if let Some(act) = active.as_mut()
++            && act.generation == current_gen
++        {
++            while let Some(chain) = act.queue.pop(&act.memory) {
++                let len = execute_request(disk.as_ref(), &device_id, &act.memory, &chain, &mut scratch);
++                // Re-check generation and reset atomically with completion + IRQ publication.
++                let state = sync.state.lock().unwrap();
++                if state.reset_requested || state.generation != current_gen {
++                    break;
++                }
++                act.queue.add_used(&act.memory, chain.head, len);
++                let notify_guest = act.queue.wants_interrupt(&act.memory);
++                if notify_guest {
++                    act.interrupt.signal_queue();
++                }
++            }
++        }
++
++        let mut state = sync.state.lock().unwrap();
++        state.in_flight = false;
++        if !state.pending {
++            sync.idle.notify_all();
++        }
+     }
+ }
+ 
+@@ -199,7 +521,12 @@ impl VirtioDevice for Block {
+     }
+ 
+     fn features(&self) -> u64 {
+-        F_SEG_MAX | F_BLK_SIZE | F_FLUSH | if self.disk.read_only() { F_RO } else { 0 }
++        let base = F_SEG_MAX | F_BLK_SIZE | F_FLUSH | F_TOPOLOGY;
++        if self.disk.read_only() {
++            base | F_RO
++        } else {
++            base | F_DISCARD | F_WRITE_ZEROES
++        }
+     }
+ 
+     fn queue_sizes(&self) -> Vec<u16> {
+@@ -211,24 +538,59 @@ impl VirtioDevice for Block {
+         config[0..8].copy_from_slice(&(self.disk.size() / SECTOR).to_le_bytes());
+         config[12..16].copy_from_slice(&SEG_MAX.to_le_bytes());
+         config[20..24].copy_from_slice(&(SECTOR as u32).to_le_bytes());
++        // Topology: 4096-byte (512 << 3) physical APFS block size, 8-sector (4 KiB) minimum I/O.
++        config[24] = 3;
++        config[26..28].copy_from_slice(&8u16.to_le_bytes());
++        if !self.disk.read_only() {
++            config[36..40].copy_from_slice(&MAX_DISCARD_WRITE_ZEROES_SECTORS.to_le_bytes());
++            config[40..44].copy_from_slice(&MAX_DISCARD_WRITE_ZEROES_SEG.to_le_bytes());
++            config[44..48].copy_from_slice(&DISCARD_SECTOR_ALIGNMENT.to_le_bytes());
++            config[48..52].copy_from_slice(&MAX_DISCARD_WRITE_ZEROES_SECTORS.to_le_bytes());
++            config[52..56].copy_from_slice(&MAX_DISCARD_WRITE_ZEROES_SEG.to_le_bytes());
++            config[56] = 1; // write_zeroes_may_unmap
++        }
+         config
+     }
+ 
+-    fn activate(&mut self, memory: Arc<GuestMemory>, queues: Vec<Queue>, interrupt: Interrupt, _features: u64) {
+-        self.active = Some(Active { memory, queues, interrupt });
++    fn activate(&mut self, memory: Arc<GuestMemory>, mut queues: Vec<Queue>, interrupt: Interrupt, _features: u64) {
++        if queues.is_empty() {
++            return;
++        }
++        self.ensure_worker();
++        let queue = queues.swap_remove(0);
++        let mut state = self.sync.state.lock().unwrap();
++        state.generation = state.generation.wrapping_add(1);
++        let generation = state.generation;
++        state.reset_requested = false;
++        state.new_activation = Some(Activation { generation, memory, queue, interrupt });
++        state.pending = true;
++        self.sync.wake.notify_one();
+     }
+ 
+-    fn notify(&mut self, _queue: usize) {
+-        let Some(mut active) = self.active.take() else { return };
+-        while let Some(chain) = active.queues[0].pop(&active.memory) {
+-            let len = self.handle(&active.memory, &chain);
+-            active.complete(0, chain.head, len);
++    fn notify(&mut self, queue: usize) {
++        if queue != 0 {
++            return;
++        }
++        let mut state = self.sync.state.lock().unwrap();
++        if !state.reset_requested {
++            state.pending = true;
++            self.sync.wake.notify_one();
+         }
+-        self.active = Some(active);
+     }
+ 
+     fn reset(&mut self) {
+-        self.active = None;
++        if self.worker.is_none() {
++            return;
++        }
++        let mut state = self.sync.state.lock().unwrap();
++        state.generation = state.generation.wrapping_add(1);
++        state.new_activation = None;
++        state.pending = false;
++        state.reset_requested = true;
++        self.sync.wake.notify_one();
++        while state.reset_requested || state.in_flight {
++            state = self.sync.idle.wait(state).unwrap();
++        }
+     }
+ 
+     fn pci_class(&self) -> u32 {
+@@ -236,17 +598,30 @@ impl VirtioDevice for Block {
+     }
+ }
+ 
++impl Drop for Block {
++    fn drop(&mut self) {
++        if let Some(worker) = self.worker.take() {
++            {
++                let mut state = self.sync.state.lock().unwrap();
++                state.drain_before_stop = true;
++                state.shutdown = true;
++                self.sync.wake.notify_one();
++            }
++            let _ = worker.join();
++        }
++    }
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+     use crate::virtio::queue::Descriptor;
+     use hvf::GuestRegion;
+-    use std::sync::Mutex;
++    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
++    use std::time::{Duration, Instant};
+ 
+     const RAM: u64 = 0x8000_0000;
+ 
+-    /// A disk of `size` bytes, the first of them in `bytes` (the rest read
+-    /// as zeros), that keeps every read and write reaching it.
+     #[derive(Clone, Default)]
+     struct Recorder(Arc<Mutex<Recorded>>);
+ 
+@@ -302,8 +677,6 @@ mod tests {
+         Descriptor { address, len, write: true }
+     }
+ 
+-    /// Runs one request (header at RAM, status at RAM + 16); its status and
+-    /// the length the device reports.
+     fn run(block: &Block, memory: &GuestMemory, kind: u32, sector: u64, data: Vec<Descriptor>) -> (u8, u32) {
+         let mut header = [0u8; 16];
+         header[0..4].copy_from_slice(&kind.to_le_bytes());
+@@ -350,13 +723,11 @@ mod tests {
+             assert_eq!(run(&block, &memory, kind, sector, data), (S_IOERR, 1), "{why}");
+         }
+         assert!(disk.0.lock().unwrap().calls.is_empty());
+-        // The last sector is still on the disk.
+         assert_eq!(run(&block, &memory, T_IN, 127, vec![writable(RAM + 0x1000, 512)]), (S_OK, 513));
+     }
+ 
+     #[test]
+     fn a_request_larger_than_a_chunk_goes_through_in_chunks() {
+-        // 40 MiB on a large disk, from 1 MiB of RAM named again and again.
+         let (block, disk, memory) = device(1 << 40, Vec::new());
+         let total = 40 << 20;
+         assert_eq!(run(&block, &memory, T_IN, 8, vec![writable(RAM, 1 << 20); 40]), (S_OK, total as u32 + 1));
+@@ -370,4 +741,192 @@ mod tests {
+             assert!(calls.windows(2).all(|w| w[0].1 + w[0].2 as u64 == w[1].1), "in order, end to end");
+         }
+     }
++
++    struct GatedFlushDisk {
++        entered: Arc<(Mutex<bool>, Condvar)>,
++        release: Arc<(Mutex<bool>, Condvar)>,
++    }
++
++    impl Disk for GatedFlushDisk {
++        fn size(&self) -> u64 {
++            64 << 10
++        }
++        fn read_only(&self) -> bool {
++            false
++        }
++        fn read_at(&self, buf: &mut [u8], _offset: u64) -> std::io::Result<()> {
++            buf.fill(0);
++            Ok(())
++        }
++        fn write_at(&self, _buf: &[u8], _offset: u64) -> std::io::Result<()> {
++            Ok(())
++        }
++        fn flush(&self) -> std::io::Result<()> {
++            {
++                let (lock, cv) = &*self.entered;
++                *lock.lock().unwrap() = true;
++                cv.notify_all();
++            }
++            let (lock, cv) = &*self.release;
++            let mut open = lock.lock().unwrap();
++            while !*open {
++                open = cv.wait(open).unwrap();
++            }
++            Ok(())
++        }
++    }
++
++    #[test]
++    fn async_notify_returns_immediately_and_publishes_only_after_flush_completes_or_suppresses_on_reset() {
++        let entered = Arc::new((Mutex::new(false), Condvar::new()));
++        let release = Arc::new((Mutex::new(false), Condvar::new()));
++        let disk = GatedFlushDisk { entered: entered.clone(), release: release.clone() };
++        let mut block = Block::new(Box::new(disk), "gated");
++        let memory = Arc::new(GuestMemory::new(GuestRegion::new(RAM, 1 << 16).unwrap()));
++        let irqs = Arc::new(AtomicUsize::new(0));
++        let irqs_c = irqs.clone();
++        let interrupt = Interrupt::new(move |high| {
++            if high {
++                irqs_c.fetch_add(1, Ordering::SeqCst);
++            }
++        });
++
++        let mut q = Queue::new(16);
++        q.size = 16;
++        q.ready = true;
++        q.desc_table = RAM + 0x1000;
++        q.avail_ring = RAM + 0x2000;
++        q.used_ring = RAM + 0x3000;
++
++        // Build T_FLUSH descriptor chain at head 0 -> status desc 1
++        let mut header = [0u8; 16];
++        header[0..4].copy_from_slice(&T_FLUSH.to_le_bytes());
++        memory.write(RAM + 0x4000, &header);
++        memory.write(q.desc_table, &(RAM + 0x4000).to_le_bytes());
++        memory.write_u32(q.desc_table + 8, 16);
++        memory.write_u16(q.desc_table + 12, 1); // NEXT
++        memory.write_u16(q.desc_table + 14, 1);
++        memory.write(q.desc_table + 16, &(RAM + 0x4010).to_le_bytes());
++        memory.write_u32(q.desc_table + 24, 1);
++        memory.write_u16(q.desc_table + 28, 2); // WRITE
++        memory.write_u16(q.desc_table + 30, 0);
++        memory.write_u16(q.avail_ring + 4, 0);
++        memory.write_u16(q.avail_ring + 2, 1);
++
++        block.activate(memory.clone(), vec![q.clone()], interrupt.clone(), 0);
++        block.notify(0);
++
++        // Wait until worker enters flush(), proving notify() returned without blocking on flush!
++        {
++            let (lock, cv) = &*entered;
++            let mut in_flush = lock.lock().unwrap();
++            while !*in_flush {
++                in_flush = cv.wait_timeout(in_flush, Duration::from_secs(2)).unwrap().0;
++            }
++        }
++        assert_eq!(memory.read_u16(q.used_ring + 2), Some(0), "no premature completion before flush finishes");
++        assert_eq!(irqs.load(Ordering::SeqCst), 0);
++
++        // Unblock flush and verify completion + IRQ arrive.
++        {
++            let (lock, cv) = &*release;
++            *lock.lock().unwrap() = true;
++            cv.notify_all();
++        }
++        let deadline = Instant::now() + Duration::from_secs(2);
++        while memory.read_u16(q.used_ring + 2) != Some(1) && Instant::now() < deadline {
++            std::thread::sleep(Duration::from_millis(1));
++        }
++        assert_eq!(memory.read_u16(q.used_ring + 2), Some(1));
++        assert_eq!(irqs.load(Ordering::SeqCst), 1);
++
++        // Test 2: Reset during blocked flush suppresses stale completion & IRQ.
++        *entered.0.lock().unwrap() = false;
++        *release.0.lock().unwrap() = false;
++        memory.write_u16(q.avail_ring + 6, 0);
++        memory.write_u16(q.avail_ring + 2, 2);
++        block.notify(0);
++        {
++            let (lock, cv) = &*entered;
++            let mut in_flush = lock.lock().unwrap();
++            while !*in_flush {
++                in_flush = cv.wait_timeout(in_flush, Duration::from_secs(2)).unwrap().0;
++            }
++        }
++        let reset_done = Arc::new(AtomicBool::new(false));
++        let reset_done_c = reset_done.clone();
++        std::thread::spawn(move || {
++            std::thread::sleep(Duration::from_millis(10));
++            let (lock, cv) = &*release;
++            *lock.lock().unwrap() = true;
++            cv.notify_all();
++            reset_done_c.store(true, Ordering::SeqCst);
++        });
++        block.reset();
++        assert!(reset_done.load(Ordering::SeqCst));
++        assert_eq!(memory.read_u16(q.used_ring + 2), Some(1), "reset suppressed stale used-ring write");
++        assert_eq!(irqs.load(Ordering::SeqCst), 1, "reset suppressed stale IRQ");
++    }
++
++    #[test]
++    fn composite_disk_vectored_scatter_gather_discard_and_write_zeroes() {
++        use crate::disk::{CompositeDisk, PartitionSpec};
++        let dir = std::env::temp_dir().join(format!("avo-blk-apfs-{}", std::process::id()));
++        let _ = std::fs::remove_dir_all(&dir);
++        std::fs::create_dir_all(&dir).unwrap();
++        let img = dir.join("data.img");
++        std::fs::write(&img, vec![0xcc; 128 * 1024]).unwrap();
++        let comp = CompositeDisk::new(
++            &[PartitionSpec { name: "data".into(), path: img.clone(), read_only: false }],
++            "blk-apfs",
++        )
++        .unwrap();
++        let start_sector = comp.layout()[0].1 / SECTOR;
++        let block = Block::new(Box::new(comp), "apfs");
++        let memory = GuestMemory::new(GuestRegion::new(RAM, 1 << 20).unwrap());
++
++        // Non-contiguous 4-segment scatter-gather write + read (exercises pwritev + preadv!).
++        for s in 0..4u64 {
++            memory.write(RAM + 0x10000 + s * 0x4000, &[0x10 + s as u8; 4096]);
++        }
++        let sg_write = (0..4u64).map(|s| readable(RAM + 0x10000 + s * 0x4000, 4096)).collect();
++        assert_eq!(run(&block, &memory, T_OUT, start_sector, sg_write), (S_OK, 1));
++
++        let sg_read = (0..4u64).map(|s| writable(RAM + 0x40000 + s * 0x4000, 4096)).collect();
++        assert_eq!(run(&block, &memory, T_IN, start_sector, sg_read), (S_OK, 16385));
++        for s in 0..4u64 {
++            let mut check = [0u8; 4096];
++            memory.read(RAM + 0x40000 + s * 0x4000, &mut check);
++            assert!(check.iter().all(|&b| b == 0x10 + s as u8));
++        }
++
++        // T_WRITE_ZEROES with invalid flag bit must return S_UNSUPP per Virtio 1.2 §5.2.6.2.
++        let mut wz_bad = [0u8; 16];
++        wz_bad[0..8].copy_from_slice(&start_sector.to_le_bytes());
++        wz_bad[8..12].copy_from_slice(&16u32.to_le_bytes());
++        wz_bad[12..16].copy_from_slice(&2u32.to_le_bytes()); // invalid flag
++        memory.write(RAM + 0x2000, &wz_bad);
++        assert_eq!(run(&block, &memory, T_WRITE_ZEROES, 0, vec![readable(RAM + 0x2000, 16)]), (S_UNSUPP, 1));
++
++        // T_WRITE_ZEROES with UNMAP=1 punches APFS hole and reads back all zeros.
++        let mut wz_ok = [0u8; 16];
++        wz_ok[0..8].copy_from_slice(&start_sector.to_le_bytes());
++        wz_ok[8..12].copy_from_slice(&16u32.to_le_bytes()); // 8 KiB = 2 APFS blocks
++        wz_ok[12..16].copy_from_slice(&WRITE_ZEROES_FLAG_UNMAP.to_le_bytes());
++        memory.write(RAM + 0x2000, &wz_ok);
++        assert_eq!(run(&block, &memory, T_WRITE_ZEROES, 0, vec![readable(RAM + 0x2000, 16)]), (S_OK, 1));
++        assert_eq!(run(&block, &memory, T_IN, start_sector, vec![writable(RAM + 0x60000, 8192)]), (S_OK, 8193));
++        let mut zeroed = [1u8; 8192];
++        memory.read(RAM + 0x60000, &mut zeroed);
++        assert!(zeroed.iter().all(|&b| b == 0));
++
++        // Remaining 8 KiB from earlier pwritev is still intact.
++        assert_eq!(run(&block, &memory, T_IN, start_sector + 16, vec![writable(RAM + 0x64000, 8192)]), (S_OK, 8193));
++        let mut tail = [0u8; 8192];
++        memory.read(RAM + 0x64000, &mut tail);
++        assert!(tail[..4096].iter().all(|&b| b == 0x12));
++        assert!(tail[4096..].iter().all(|&b| b == 0x13));
++
++        std::fs::remove_dir_all(dir).unwrap();
++    }
+ }
+diff --git a/engine/hvf/vmm/src/virtio/console.rs b/engine/hvf/vmm/src/virtio/console.rs
+index b0600c0..cf095ec 100644
+--- a/engine/hvf/vmm/src/virtio/console.rs
++++ b/engine/hvf/vmm/src/virtio/console.rs
+@@ -60,7 +60,7 @@ impl Console {
+             active.queues[RX].add_used(&active.memory, chain.head, written as u32);
+             delivered = true;
+         }
+-        if delivered {
++        if delivered && active.queues[RX].wants_interrupt(&active.memory) {
+             active.interrupt.signal_queue();
+         }
+     }
+diff --git a/engine/hvf/vmm/src/virtio/fs/server.rs b/engine/hvf/vmm/src/virtio/fs/server.rs
+index a2718ee..188b483 100644
+--- a/engine/hvf/vmm/src/virtio/fs/server.rs
++++ b/engine/hvf/vmm/src/virtio/fs/server.rs
+@@ -57,8 +57,21 @@ pub const CREATE: u32 = 35;
+ pub const INTERRUPT: u32 = 36;
+ pub const DESTROY: u32 = 38;
+ pub const BATCH_FORGET: u32 = 42;
++pub const FALLOCATE: u32 = 43;
+ pub const RENAME2: u32 = 45;
+ pub const SYNCFS: u32 = 50;
++pub const COPY_FILE_RANGE: u32 = 53;
++
++const FALLOC_FL_KEEP_SIZE: u32 = 0x01;
++const FALLOC_FL_PUNCH_HOLE: u32 = 0x02;
++
++#[repr(C)]
++struct Fpunchhole {
++    fp_flags: u32,
++    reserved: u32,
++    fp_offset: libc::off_t,
++    fp_length: libc::off_t,
++}
+ 
+ pub const ROOT: u64 = 1;
+ const VERSION: (u32, u32) = (7, 31);
+@@ -138,11 +151,13 @@ mod libc_linux {
+     pub const ENOENT: i32 = 2;
+     pub const EIO: i32 = 5;
+     pub const EBADF: i32 = 9;
++    #[cfg(test)]
+     pub const EEXIST: i32 = 17;
+     pub const ENOTDIR: i32 = 20;
+     pub const EINVAL: i32 = 22;
+     pub const ENAMETOOLONG: i32 = 36;
+     pub const ENOSYS: i32 = 38;
++    pub const EOPNOTSUPP: i32 = 95;
+ }
+ 
+ type Result<T> = std::result::Result<T, i32>;
+@@ -258,8 +273,26 @@ struct Node {
+     lookups: u64,
+ }
+ 
++struct OpenFile {
++    file: File,
++    readable: bool,
++    writable: bool,
++}
++
++impl OpenFile {
++    fn new(file: File, flags: u32) -> Self {
++        let (readable, writable) = match flags & L_ACCMODE {
++            0 => (true, false),
++            L_WRONLY => (false, true),
++            L_RDWR => (true, true),
++            _ => (false, false),
++        };
++        Self { file, readable, writable }
++    }
++}
++
+ enum Handle {
+-    File(File),
++    File(OpenFile),
+     /// A listing taken at OPENDIR: (inode, type, name).
+     Dir(Vec<(u64, u32, Vec<u8>)>),
+ }
+@@ -338,8 +371,10 @@ impl SharedDir {
+             LINK => self.link(header.node, &mut reader),
+             OPEN => self.open(header.node, &mut reader),
+             CREATE => self.create(header.node, &mut reader),
+-            READ => self.read(&mut reader),
++            READ => return Some(self.read_framed(header.unique, &mut reader)),
+             WRITE => self.write(&mut reader),
++            FALLOCATE => self.fallocate(&mut reader),
++            COPY_FILE_RANGE => self.copy_file_range(&mut reader),
+             RELEASE | RELEASEDIR => {
+                 if let Ok(fh) = reader.u64() {
+                     self.handles.remove(&fh);
+@@ -473,7 +508,7 @@ impl SharedDir {
+         let _ = reader.u32();
+         let fh = reader.u64().unwrap_or(0);
+         let metadata = match self.handles.get(&fh) {
+-            Some(Handle::File(file)) if flags & GETATTR_FH != 0 => host(file.metadata())?,
++            Some(Handle::File(open)) if flags & GETATTR_FH != 0 => host(open.file.metadata())?,
+             _ => host(std::fs::symlink_metadata(self.node_path(node)?))?,
+         };
+         Ok(attr_out(&metadata))
+@@ -493,7 +528,12 @@ impl SharedDir {
+         let path = self.node_path(node)?;
+         if valid & FATTR_SIZE != 0 {
+             match self.handles.get(&fh) {
+-                Some(Handle::File(file)) if valid & FATTR_FH != 0 => host(file.set_len(size))?,
++                Some(Handle::File(open)) if valid & FATTR_FH != 0 => {
++                    if !open.writable {
++                        return Err(libc_linux::EBADF);
++                    }
++                    host(open.file.set_len(size))?
++                }
+                 _ => host(open_nofollow(&path, OpenOptions::new().write(true)).and_then(|file| file.set_len(size)))?,
+             }
+         }
+@@ -622,22 +662,29 @@ impl SharedDir {
+ 
+     fn open(&mut self, node: u64, reader: &mut Reader) -> Result<Vec<u8>> {
+         let flags = reader.u32()?;
++        if flags & L_ACCMODE == 3 {
++            return Err(libc_linux::EINVAL);
++        }
+         let path = self.node_path(node)?;
+         let mut options = access(flags);
+         if flags & L_TRUNC != 0 && flags & L_ACCMODE != 0 {
+             options.truncate(true);
+         }
+         let file = host(open_nofollow(&path, &mut options))?;
+-        let fh = self.keep(Handle::File(file));
++        let fh = self.keep(Handle::File(OpenFile::new(file, flags)));
+         Ok(Self::open_out(fh))
+     }
+ 
+     fn create(&mut self, parent: u64, reader: &mut Reader) -> Result<Vec<u8>> {
+         let flags = reader.u32()?;
++        if flags & L_ACCMODE == 3 {
++            return Err(libc_linux::EINVAL);
++        }
+         reader.skip(12)?; // mode, umask, open flags
+         let name = reader.name()?.to_vec();
+         let (host_path, relative) = self.child(parent, &name)?;
+-        // Creating needs write access on the Mac, even for O_RDONLY | O_CREAT.
++        // Creating needs write access on the Mac, even for O_RDONLY | O_CREAT,
++        // while `OpenFile::new(file, flags)` still enforces the guest's L_ACCMODE!
+         let mut options = access(if flags & L_ACCMODE == 0 { L_RDWR } else { flags });
+         options.mode(0o644);
+         if flags & L_EXCL != 0 {
+@@ -650,35 +697,197 @@ impl SharedDir {
+         }
+         let file = host(open_nofollow(&host_path, &mut options))?;
+         let mut out = self.entry(relative, &host_path)?;
+-        let fh = self.keep(Handle::File(file));
++        let fh = self.keep(Handle::File(OpenFile::new(file, flags)));
+         out.extend_from_slice(&Self::open_out(fh));
+         Ok(out)
+     }
+ 
+-    fn file(&self, fh: u64) -> Result<&File> {
++    fn file_read(&self, fh: u64) -> Result<&File> {
++        match self.handles.get(&fh) {
++            Some(Handle::File(open)) if open.readable => Ok(&open.file),
++            _ => Err(libc_linux::EBADF),
++        }
++    }
++
++    fn file_write(&self, fh: u64) -> Result<&File> {
+         match self.handles.get(&fh) {
+-            Some(Handle::File(file)) => Ok(file),
++            Some(Handle::File(open)) if open.writable => Ok(&open.file),
+             _ => Err(libc_linux::EBADF),
+         }
+     }
+ 
+-    fn read(&mut self, reader: &mut Reader) -> Result<Vec<u8>> {
++    fn read_framed(&mut self, unique: u64, reader: &mut Reader) -> Vec<u8> {
++        let parsed = (|| -> Result<(&File, u64, usize)> {
++            let fh = reader.u64()?;
++            let offset = reader.u64()?;
++            let size = reader.u32()?.min(MAX_TRANSFER) as usize;
++            if offset.checked_add(size as u64).is_none_or(|end| end > i64::MAX as u64) {
++                return Err(libc_linux::EINVAL);
++            }
++            let file = self.file_read(fh)?;
++            Ok((file, offset, size))
++        })();
++        let (file, offset, size) = match parsed {
++            Ok(v) => v,
++            Err(errno) => return reply(unique, Err(errno)),
++        };
++        use std::os::fd::AsRawFd;
++        let fd = file.as_raw_fd();
++        let mut out: Vec<u8> = Vec::with_capacity(16 + size);
++        out.extend_from_slice(&0u32.to_le_bytes()); // patched once final length is known
++        out.extend_from_slice(&0i32.to_le_bytes());
++        out.extend_from_slice(&unique.to_le_bytes());
++        let mut done = 0usize;
++        while done < size {
++            let dst = unsafe { out.as_mut_ptr().add(16 + done) };
++            let rc = unsafe {
++                libc::pread(
++                    fd,
++                    dst.cast(),
++                    size - done,
++                    (offset + done as u64) as libc::off_t,
++                )
++            };
++            if rc == 0 {
++                break;
++            }
++            if rc < 0 {
++                let err = io::Error::last_os_error();
++                if err.kind() == io::ErrorKind::Interrupted {
++                    continue;
++                }
++                return reply(unique, Err(linux_errno(&err)));
++            }
++            done += rc as usize;
++        }
++        unsafe {
++            out.set_len(16 + done);
++        }
++        let total_len = (16 + done) as u32;
++        out[0..4].copy_from_slice(&total_len.to_le_bytes());
++        out
++    }
++
++    fn fallocate(&mut self, reader: &mut Reader) -> Result<Vec<u8>> {
++        use std::os::fd::AsRawFd;
+         let fh = reader.u64()?;
+         let offset = reader.u64()?;
+-        let size = reader.u32()?.min(MAX_TRANSFER) as usize;
+-        let file = self.file(fh)?;
+-        let mut buffer = vec![0u8; size];
+-        let mut done = 0;
+-        while done < size {
+-            match file.read_at(&mut buffer[done..], offset + done as u64) {
++        let length = reader.u64()?;
++        let mode = reader.u32()?;
++        let file = self.file_write(fh)?;
++        if length == 0 || offset > i64::MAX as u64 {
++            return Err(libc_linux::EINVAL);
++        }
++        let end = offset
++            .checked_add(length)
++            .filter(|&end| end <= i64::MAX as u64)
++            .ok_or(libc_linux::EINVAL)?;
++        let fd = file.as_raw_fd();
++        let current_len = host(file.metadata())?.len();
++        if mode == 0 || mode == FALLOC_FL_KEEP_SIZE {
++            if end > current_len {
++                let mut store = libc::fstore_t {
++                    fst_flags: libc::F_ALLOCATEALL,
++                    fst_posmode: libc::F_PEOFPOSMODE,
++                    fst_offset: 0,
++                    fst_length: (end - current_len) as libc::off_t,
++                    fst_bytesalloc: 0,
++                };
++                unsafe {
++                    let _ = libc::fcntl(fd, libc::F_PREALLOCATE, &mut store);
++                }
++                if mode == 0 {
++                    host(file.set_len(end))?;
++                }
++            }
++            Ok(Vec::new())
++        } else if mode == (FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE) {
++            if offset < current_len {
++                let actual_end = end.min(current_len);
++                let aligned_start = offset.next_multiple_of(4096);
++                let aligned_end = actual_end & !4095;
++                let mut punched = false;
++                if aligned_start < aligned_end {
++                    let hole = Fpunchhole {
++                        fp_flags: 0,
++                        reserved: 0,
++                        fp_offset: aligned_start as libc::off_t,
++                        fp_length: (aligned_end - aligned_start) as libc::off_t,
++                    };
++                    punched = unsafe { libc::fcntl(fd, libc::F_PUNCHHOLE, &hole) == 0 };
++                }
++                const ZERO_4K: [u8; 4096] = [0u8; 4096];
++                if punched {
++                    if offset < aligned_start {
++                        host(file.write_all_at(&ZERO_4K[..(aligned_start - offset) as usize], offset))?;
++                    }
++                    if aligned_end < actual_end {
++                        host(file.write_all_at(&ZERO_4K[..(actual_end - aligned_end) as usize], aligned_end))?;
++                    }
++                } else {
++                    let mut cur = offset;
++                    while cur < actual_end {
++                        let step = (actual_end - cur).min(4096) as usize;
++                        host(file.write_all_at(&ZERO_4K[..step], cur))?;
++                        cur += step as u64;
++                    }
++                }
++            }
++            Ok(Vec::new())
++        } else {
++            Err(libc_linux::EOPNOTSUPP)
++        }
++    }
++
++    fn copy_file_range(&mut self, reader: &mut Reader) -> Result<Vec<u8>> {
++        let fh_in = reader.u64()?;
++        let off_in = reader.u64()?;
++        let _node_out = reader.u64()?;
++        let fh_out = reader.u64()?;
++        let off_out = reader.u64()?;
++        let len = reader.u64()?.min(MAX_TRANSFER as u64) as usize;
++        let flags = reader.u64()?;
++        if flags != 0 {
++            return Err(libc_linux::EINVAL);
++        }
++        let in_file = self.file_read(fh_in)?;
++        let out_file = self.file_write(fh_out)?;
++        let end_in = off_in
++            .checked_add(len as u64)
++            .filter(|&end| end <= i64::MAX as u64)
++            .ok_or(libc_linux::EINVAL)?;
++        let end_out = off_out
++            .checked_add(len as u64)
++            .filter(|&end| end <= i64::MAX as u64)
++            .ok_or(libc_linux::EINVAL)?;
++        if len > 0 {
++            let same_inode = if fh_in == fh_out {
++                true
++            } else {
++                let m_in = host(in_file.metadata())?;
++                let m_out = host(out_file.metadata())?;
++                (m_in.dev(), m_in.ino()) == (m_out.dev(), m_out.ino())
++            };
++            if same_inode && off_in < end_out && off_out < end_in {
++                return Err(libc_linux::EINVAL);
++            }
++        }
++        let mut buf = vec![0u8; len.min(256 * 1024)];
++        let mut copied = 0usize;
++        while copied < len {
++            let ask = (len - copied).min(buf.len());
++            let n = match in_file.read_at(&mut buf[..ask], off_in + copied as u64) {
+                 Ok(0) => break,
+-                Ok(n) => done += n,
++                Ok(n) => n,
+                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                 Err(e) => return Err(linux_errno(&e)),
+-            }
++            };
++            host(out_file.write_all_at(&buf[..n], off_out + copied as u64))?;
++            copied += n;
+         }
+-        buffer.truncate(done);
+-        Ok(buffer)
++        let mut out = Writer::default();
++        out.u32(copied as u32).u32(0);
++        Ok(out.0)
+     }
+ 
+     fn write(&mut self, reader: &mut Reader) -> Result<Vec<u8>> {
+@@ -688,7 +897,10 @@ impl SharedDir {
+         reader.skip(20)?; // write flags, lock owner, flags, padding
+         let data = reader.rest();
+         let data = &data[..size.min(data.len())];
+-        host(self.file(fh)?.write_all_at(data, offset))?;
++        if offset.checked_add(data.len() as u64).is_none_or(|end| end > i64::MAX as u64) {
++            return Err(libc_linux::EINVAL);
++        }
++        host(self.file_write(fh)?.write_all_at(data, offset))?;
+         let mut out = Writer::default();
+         out.u32(data.len() as u32).u32(0);
+         Ok(out.0)
+@@ -696,8 +908,8 @@ impl SharedDir {
+ 
+     fn fsync(&mut self, reader: &mut Reader) -> Result<Vec<u8>> {
+         let fh = reader.u64()?;
+-        if let Some(Handle::File(file)) = self.handles.get(&fh) {
+-            host(file.sync_all())?;
++        if let Some(Handle::File(open)) = self.handles.get(&fh) {
++            host(open.file.sync_all())?;
+         }
+         Ok(Vec::new())
+     }
+@@ -779,7 +991,12 @@ fn access(flags: u32) -> OpenOptions {
+ }
+ 
+ fn open_nofollow(path: &Path, options: &mut OpenOptions) -> io::Result<File> {
+-    options.custom_flags(libc::O_NOFOLLOW).open(path)
++    use std::os::fd::AsRawFd;
++    let file = options.custom_flags(libc::O_NOFOLLOW).open(path)?;
++    unsafe {
++        let _ = libc::fcntl(file.as_raw_fd(), libc::F_RDAHEAD, 1);
++    }
++    Ok(file)
+ }
+ 
+ /// `fuse_attr` for a host file, as Android's media storage owns it.
+@@ -1072,4 +1289,82 @@ mod tests {
+         assert_eq!(linux_errno(&io::Error::from_raw_os_error(libc::ENOATTR)), 61);
+         assert_eq!(linux_errno(&io::Error::from_raw_os_error(9999)), libc_linux::EIO);
+     }
++
++    #[test]
++    fn fallocate_and_copy_file_range_enforce_access_modes_bounds_and_overlap() {
++        let folder = Folder::new("falloc-copy");
++        let mut guest = Guest::new(&folder);
++
++        // CREATE with O_RDONLY must still enforce read-only handle semantics on WRITE and FALLOCATE.
++        let mut c_args = Writer::default();
++        c_args.u32(0o100 | L_EXCL).u32(0o644).u32(0o022).u32(0); // O_RDONLY | O_CREAT | O_EXCL
++        c_args.0.extend_from_slice(&Guest::name("ro-created.bin"));
++        let c_out = guest.call(CREATE, ROOT, &c_args.0).unwrap();
++        let ro_created_node = Guest::entry(&c_out).0;
++        let ro_created_fh = u64::from_le_bytes(c_out[128..136].try_into().unwrap());
++        let mut w_args = Writer::default();
++        w_args.u64(ro_created_fh).u64(0).u32(4).u32(0).u64(0).u32(0).u32(0);
++        w_args.0.extend_from_slice(b"nope");
++        assert_eq!(guest.call(WRITE, ro_created_node, &w_args.0).err(), Some(libc_linux::EBADF));
++        guest.release(ro_created_node, ro_created_fh);
++
++        // Populate source file with 12 KiB of patterned data.
++        let (src_node, src_rw) = guest.create(ROOT, "src.bin");
++        let pattern: Vec<u8> = (0..12288u32).map(|i| (i % 251) as u8).collect();
++        assert_eq!(guest.write(src_node, src_rw, 0, &pattern), pattern.len() as u32);
++
++        // fallocate on O_RDONLY handle must return EBADF even when end <= current_len.
++        let src_ro = guest.open(src_node, 0).unwrap();
++        let mut fa = Writer::default();
++        fa.u64(src_ro).u64(0).u64(4096).u32(0).u32(0);
++        assert_eq!(guest.call(FALLOCATE, src_node, &fa.0).err(), Some(libc_linux::EBADF));
++
++        // fallocate with length == 0 on writable handle must return EINVAL.
++        let mut fa_zero = Writer::default();
++        fa_zero.u64(src_rw).u64(0).u64(0).u32(0).u32(0);
++        assert_eq!(guest.call(FALLOCATE, src_node, &fa_zero.0).err(), Some(libc_linux::EINVAL));
++
++        // Unaligned hole punch zeroes exact bytes and preserves file size.
++        let mut fa_punch = Writer::default();
++        fa_punch.u64(src_rw).u64(3000).u64(6000).u32(FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE).u32(0);
++        guest.call(FALLOCATE, src_node, &fa_punch.0).unwrap();
++        let after_punch = guest.read(src_node, src_ro, 0, 16384);
++        assert_eq!(after_punch.len(), 12288);
++        assert_eq!(&after_punch[..3000], &pattern[..3000]);
++        assert!(after_punch[3000..9000].iter().all(|&b| b == 0));
++        assert_eq!(&after_punch[9000..], &pattern[9000..]);
++
++        // copy_file_range rejects overlapping ranges on the same file (both same fh and separate fh).
++        let mut cfr_same = Writer::default();
++        cfr_same.u64(src_rw).u64(0).u64(src_node).u64(src_rw).u64(1024).u64(4096).u64(0);
++        assert_eq!(guest.call(COPY_FILE_RANGE, src_node, &cfr_same.0).err(), Some(libc_linux::EINVAL));
++
++        let src_wo = guest.open(src_node, L_WRONLY).unwrap();
++        let mut cfr_two_fds = Writer::default();
++        cfr_two_fds.u64(src_ro).u64(512).u64(src_node).u64(src_wo).u64(2048).u64(4096).u64(0);
++        assert_eq!(guest.call(COPY_FILE_RANGE, src_node, &cfr_two_fds.0).err(), Some(libc_linux::EINVAL));
++
++        // copy_file_range rejects O_WRONLY as source and O_RDONLY as destination with EBADF.
++        let (dst_node, dst_rw) = guest.create(ROOT, "dst.bin");
++        let mut bad_src = Writer::default();
++        bad_src.u64(src_wo).u64(0).u64(dst_node).u64(dst_rw).u64(0).u64(128).u64(0);
++        assert_eq!(guest.call(COPY_FILE_RANGE, src_node, &bad_src.0).err(), Some(libc_linux::EBADF));
++        let mut bad_dst = Writer::default();
++        bad_dst.u64(src_ro).u64(0).u64(src_node).u64(src_ro).u64(4096).u64(128).u64(0);
++        assert_eq!(guest.call(COPY_FILE_RANGE, src_node, &bad_dst.0).err(), Some(libc_linux::EBADF));
++
++        // Valid cross-file copy_file_range copies exact bytes.
++        let mut ok_cfr = Writer::default();
++        ok_cfr.u64(src_ro).u64(9000).u64(dst_node).u64(dst_rw).u64(64).u64(2000).u64(0);
++        let copied_out = guest.call(COPY_FILE_RANGE, src_node, &ok_cfr.0).unwrap();
++        assert_eq!(u32::from_le_bytes(copied_out[0..4].try_into().unwrap()), 2000);
++        let dst_bytes = guest.read(dst_node, dst_rw, 0, 4096);
++        assert!(dst_bytes[..64].iter().all(|&b| b == 0));
++        assert_eq!(&dst_bytes[64..2064], &pattern[9000..11000]);
++
++        guest.release(src_node, src_ro);
++        guest.release(src_node, src_wo);
++        guest.release(src_node, src_rw);
++        guest.release(dst_node, dst_rw);
++    }
+ }
+diff --git a/engine/hvf/vmm/src/virtio/gpu.rs b/engine/hvf/vmm/src/virtio/gpu.rs
+index 10494dc..c04c57a 100644
+--- a/engine/hvf/vmm/src/virtio/gpu.rs
++++ b/engine/hvf/vmm/src/virtio/gpu.rs
+@@ -185,7 +185,7 @@ struct State {
+     resources: HashMap<u32, Resource>,
+     events: u32,
+     active: Option<Active>,
+-    sink: Box<dyn FrameSink>,
++    sink: Arc<Mutex<Box<dyn FrameSink>>>,
+     /// GPU mode: the render thread holds `Active`; display changes still
+     /// need the interrupt.
+     config_interrupt: Option<Interrupt>,
+@@ -213,7 +213,17 @@ impl DisplayControl {
+             }
+             None => {
+                 scanout.enabled = false;
+-                state.sink.scanout_removed(index);
++                let sink = state.sink.clone();
++                drop(state);
++                sink.lock().unwrap().scanout_removed(index);
++                let mut state = self.0.lock().unwrap();
++                state.events |= EVENT_DISPLAY;
++                if let Some(active) = &state.active {
++                    active.interrupt.signal_config();
++                } else if let Some(interrupt) = &state.config_interrupt {
++                    interrupt.signal_config();
++                }
++                return;
+             }
+         }
+         state.events |= EVENT_DISPLAY;
+@@ -240,7 +250,14 @@ impl Gpu {
+         for (i, &(width, height)) in displays.iter().enumerate().take(MAX_SCANOUTS) {
+             scanouts[i] = Scanout { width, height, enabled: true, resource: 0, rect: None, refresh: edid::DEFAULT_RATE };
+         }
+-        let state = State { scanouts, resources: HashMap::new(), events: 0, active: None, sink, config_interrupt: None };
++        let state = State {
++            scanouts,
++            resources: HashMap::new(),
++            events: 0,
++            active: None,
++            sink: Arc::new(Mutex::new(sink)),
++            config_interrupt: None,
++        };
+         Gpu { state: Arc::new(Mutex::new(state)), renderer: None, lease: None }
+     }
+ 
+@@ -460,7 +477,7 @@ impl State {
+                             // of this id would read past this one.
+                             if s.enabled && s.resource == id && r.within(res.width, res.height) {
+                                 let start = r.y as usize * stride + r.x as usize * 4;
+-                                self.sink.frame(Frame {
++                                self.sink.lock().unwrap().frame(Frame {
+                                     scanout: index,
+                                     width: r.width,
+                                     height: r.height,
+diff --git a/engine/hvf/vmm/src/virtio/gpu/gfxstream.rs b/engine/hvf/vmm/src/virtio/gpu/gfxstream.rs
+index 6b7f077..798f803 100644
+--- a/engine/hvf/vmm/src/virtio/gpu/gfxstream.rs
++++ b/engine/hvf/vmm/src/virtio/gpu/gfxstream.rs
+@@ -132,6 +132,8 @@ pub struct Library {
+     pub create_blob: unsafe extern "C" fn(u32, u32, *const CreateBlob, *const libc::iovec, u32, *const Handle) -> c_int,
+     pub resource_map: unsafe extern "C" fn(u32, *mut *mut c_void, *mut u64) -> c_int,
+     pub resource_unmap: unsafe extern "C" fn(u32) -> c_int,
++    /// Optional thread-safe off-thread readback entry point (with optional NEON RGBA->BGRA swizzle).
++    pub read_color_buffer_mt: Option<unsafe extern "C" fn(u32, u32, u32, *mut u8, u64, u32) -> c_int>,
+ }
+ 
+ /// The Android Emulator's backend's `@rpath` dependencies in `lib64`.
+@@ -211,6 +213,12 @@ impl Library {
+             return Err(format!("cannot load {name}.dylib: {error}"));
+         }
+         let backend = dlopen(&backend, libc::RTLD_NOW | libc::RTLD_LOCAL)?;
++        let read_mt_ptr = unsafe { libc::dlsym(backend, c"stream_renderer_read_color_buffer_mt".as_ptr()) };
++        let read_color_buffer_mt = if read_mt_ptr.is_null() {
++            None
++        } else {
++            Some(unsafe { std::mem::transmute::<*mut c_void, unsafe extern "C" fn(u32, u32, u32, *mut u8, u64, u32) -> c_int>(read_mt_ptr) })
++        };
+         Ok(Library {
+             init: symbol!(backend, "init"),
+             get_cap_set: symbol!(backend, "get_cap_set"),
+@@ -230,6 +238,7 @@ impl Library {
+             create_blob: symbol!(backend, "create_blob"),
+             resource_map: symbol!(backend, "resource_map"),
+             resource_unmap: symbol!(backend, "resource_unmap"),
++            read_color_buffer_mt,
+         })
+     }
+ 
+@@ -278,7 +287,15 @@ impl Library {
+ /// # Safety
+ /// Changes the process environment: call it before any thread starts.
+ pub unsafe fn set_environment(emulator: &Path) {
+-    let defaults = [("ANDROID_EMU_VK_ICD", "moltenvk"), ("ANDROID_EMU_HEADLESS", "1")];
++    let defaults = [
++        ("ANDROID_EMU_VK_ICD", "moltenvk"),
++        ("ANDROID_EMU_HEADLESS", "1"),
++        // Offload Metal command buffer encoding/submission and maximize concurrent shader compiles.
++        ("MVK_CONFIG_SYNCHRONOUS_QUEUE_SUBMITS", "0"),
++        ("MVK_CONFIG_MAX_ACTIVE_METAL_COMMAND_BUFFERS_PER_QUEUE", "256"),
++        ("MVK_CONFIG_SHOULD_MAXIMIZE_CONCURRENT_COMPILATION", "1"),
++        ("MVK_CONFIG_SHADER_COMPRESSION_ALGORITHM", "3"),
++    ];
+     unsafe {
+         std::env::set_var("ANDROID_EMULATOR_LAUNCHER_DIR", emulator);
+         std::env::set_var("ANDROID_EMU_VK_LOADER_PATH", emulator.join("lib64/vulkan/libvulkan.dylib"));
+diff --git a/engine/hvf/vmm/src/virtio/gpu/render.rs b/engine/hvf/vmm/src/virtio/gpu/render.rs
+index 91ea17f..435cf0a 100644
+--- a/engine/hvf/vmm/src/virtio/gpu/render.rs
++++ b/engine/hvf/vmm/src/virtio/gpu/render.rs
+@@ -29,10 +29,11 @@ use crate::frames::FrameHandle;
+ use crate::virtio::Active;
+ use crate::virtio::queue::Chain;
+ use std::collections::{HashMap, HashSet};
+-use std::ffi::{CStr, c_void};
++use std::ffi::{CStr, c_int, c_void};
+ use std::path::Path;
++use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+-use std::sync::{Arc, Mutex, MutexGuard};
++use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+ use std::time::{Duration, Instant};
+ 
+ pub use super::gfxstream::set_environment;
+@@ -162,13 +163,18 @@ pub fn start(emulator: &Path, display: (u32, u32), hwc: Hwc, verbose: bool) -> R
+     let dir = emulator.to_path_buf();
+     std::thread::Builder::new()
+         .name("gpu-render".into())
+-        .spawn(move || match Renderer::new(&dir, display, fences, verbose) {
+-            Ok((renderer, device)) => {
+-                let _ = ready.send(Ok(device));
+-                renderer.run(rx);
++        .spawn(move || {
++            unsafe {
++                libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE, 0);
+             }
+-            Err(e) => {
+-                let _ = ready.send(Err(e));
++            match Renderer::new(&dir, display, fences, verbose) {
++                Ok((renderer, device)) => {
++                    let _ = ready.send(Ok(device));
++                    renderer.run(rx);
++                }
++                Err(e) => {
++                    let _ = ready.send(Err(e));
++                }
+             }
+         })
+         .map_err(|e| e.to_string())?;
+@@ -228,6 +234,254 @@ struct Stats {
+     printed: Option<(usize, usize, usize, u64, usize, u64, u64, u64)>,
+ }
+ 
++struct ReadbackJob {
++    scanout: usize,
++    resource_id: u32,
++    width: u32,
++    height: u32,
++    rect: Rect,
++    format: Format,
++    sink: Arc<Mutex<Box<dyn super::FrameSink>>>,
++    events: FrameHandle,
++}
++
++struct ReadbackMailbox {
++    jobs: [Option<ReadbackJob>; MAX_SCANOUTS],
++    active_resource: Option<u32>,
++    generation: u64,
++    shutdown: bool,
++}
++
++struct AsyncReadback {
++    shared: Arc<(Mutex<ReadbackMailbox>, Condvar, Condvar)>,
++    readbacks: Arc<AtomicU64>,
++    readback_ns_total: Arc<AtomicU64>,
++    readback_ns_max: Arc<AtomicU64>,
++    first_frame: Arc<AtomicBool>,
++    join: Option<std::thread::JoinHandle<()>>,
++}
++
++impl AsyncReadback {
++    fn start(
++        read_mt: unsafe extern "C" fn(u32, u32, u32, *mut u8, u64, u32) -> c_int,
++        first_frame: Arc<AtomicBool>,
++    ) -> Option<AsyncReadback> {
++        let shared = Arc::new((
++            Mutex::new(ReadbackMailbox {
++                jobs: std::array::from_fn(|_| None),
++                active_resource: None,
++                generation: 0,
++                shutdown: false,
++            }),
++            Condvar::new(),
++            Condvar::new(),
++        ));
++        let readbacks = Arc::new(AtomicU64::new(0));
++        let readback_ns_total = Arc::new(AtomicU64::new(0));
++        let readback_ns_max = Arc::new(AtomicU64::new(0));
++        let s = shared.clone();
++        let rb_count = readbacks.clone();
++        let rb_total = readback_ns_total.clone();
++        let rb_max = readback_ns_max.clone();
++        let ff = first_frame.clone();
++        let join = std::thread::Builder::new()
++            .name("gpu-readback".into())
++            .spawn(move || {
++                unsafe {
++                    libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE, 0);
++                }
++                let (lock, wake, idle) = &*s;
++                let mut scratch = Vec::<u8>::new();
++                let mut cursor = 0usize;
++                loop {
++                    let (job, job_gen) = {
++                        let mut mb = lock.lock().unwrap();
++                        loop {
++                            if mb.shutdown {
++                                mb.active_resource = None;
++                                idle.notify_all();
++                                return;
++                            }
++                            let mut picked = None;
++                            for offset in 0..MAX_SCANOUTS {
++                                let idx = (cursor + offset) % MAX_SCANOUTS;
++                                if let Some(job) = mb.jobs[idx].take() {
++                                    cursor = (idx + 1) % MAX_SCANOUTS;
++                                    picked = Some(job);
++                                    break;
++                                }
++                            }
++                            if let Some(job) = picked {
++                                mb.active_resource = Some(job.resource_id);
++                                break (job, mb.generation);
++                            }
++                            mb.active_resource = None;
++                            idle.notify_all();
++                            mb = wake.wait(mb).unwrap();
++                        }
++                    };
++
++                    let started = Instant::now();
++                    // Authoritative VkFormat channel order is inspected inside C++ readback:
++                    // pass want_swizzle=1 whenever we want direct native BGRA output.
++                    let (want_swizzle, published_format) = match job.format {
++                        Format::Rgba | Format::Rgbx | Format::Bgra | Format::Bgrx => {
++                            (1u32, Format::Bgra)
++                        }
++                        other => (0u32, other),
++                    };
++                    let full = (job.rect.x, job.rect.y, job.rect.width, job.rect.height)
++                        == (0, 0, job.width, job.height);
++                    let mut sink = job.sink.lock().unwrap();
++                    let shown = if full {
++                        sink.fill_frame(
++                            job.scanout,
++                            job.width,
++                            job.height,
++                            published_format,
++                            &mut |buffer| unsafe {
++                                read_mt(
++                                    job.resource_id,
++                                    job.width,
++                                    job.height,
++                                    buffer.as_mut_ptr(),
++                                    buffer.len() as u64,
++                                    want_swizzle,
++                                ) == 0
++                            },
++                        )
++                    } else {
++                        let size = job.width as usize * job.height as usize * 4;
++                        let room = scratch.try_reserve_exact(size.saturating_sub(scratch.len())).is_ok();
++                        if room {
++                            scratch.resize(size, 0);
++                        }
++                        room && unsafe {
++                            read_mt(
++                                job.resource_id,
++                                job.width,
++                                job.height,
++                                scratch.as_mut_ptr(),
++                                scratch.len() as u64,
++                                want_swizzle,
++                            ) == 0
++                        } && sink.fill_frame(
++                            job.scanout,
++                            job.rect.width,
++                            job.rect.height,
++                            published_format,
++                            &mut |buffer| {
++                                let row = job.rect.width as usize * 4;
++                                for y in 0..job.rect.height as usize {
++                                    let from = ((job.rect.y as usize + y) * job.width as usize
++                                        + job.rect.x as usize)
++                                        * 4;
++                                    buffer[y * row..(y + 1) * row]
++                                        .copy_from_slice(&scratch[from..from + row]);
++                                }
++                                true
++                            },
++                        )
++                    };
++                    drop(sink);
++                    let ns = started.elapsed().as_nanos() as u64;
++                    rb_count.fetch_add(1, Ordering::Relaxed);
++                    rb_total.fetch_add(ns, Ordering::Relaxed);
++                    let mut prev_max = rb_max.load(Ordering::Relaxed);
++                    while ns > prev_max {
++                        match rb_max.compare_exchange_weak(
++                            prev_max,
++                            ns,
++                            Ordering::Relaxed,
++                            Ordering::Relaxed,
++                        ) {
++                            Ok(_) => break,
++                            Err(actual) => prev_max = actual,
++                        }
++                    }
++
++                    let same_gen = {
++                        let mut mb = lock.lock().unwrap();
++                        let ok = mb.generation == job_gen;
++                        mb.active_resource = None;
++                        idle.notify_all();
++                        ok
++                    };
++                    if shown && same_gen && !ff.swap(true, Ordering::AcqRel) {
++                        job.events.emit_sticky(format!("gpu first-frame {}", job.scanout));
++                    }
++                }
++            })
++            .ok()?;
++        Some(AsyncReadback {
++            shared,
++            readbacks,
++            readback_ns_total,
++            readback_ns_max,
++            first_frame,
++            join: Some(join),
++        })
++    }
++
++    fn enqueue(&self, job: ReadbackJob) {
++        let (lock, wake, _) = &*self.shared;
++        let scanout = job.scanout;
++        let mut mb = lock.lock().unwrap();
++        mb.jobs[scanout] = Some(job);
++        wake.notify_one();
++    }
++
++    fn retire_resource(&self, resource_id: u32) {
++        let (lock, _, idle) = &*self.shared;
++        let mut mb = lock.lock().unwrap();
++        for slot in &mut mb.jobs {
++            if slot.as_ref().is_some_and(|j| j.resource_id == resource_id) {
++                *slot = None;
++            }
++        }
++        while mb.active_resource == Some(resource_id) {
++            mb = idle.wait(mb).unwrap();
++        }
++    }
++
++    fn clear_all(&self) {
++        let (lock, _, idle) = &*self.shared;
++        let mut mb = lock.lock().unwrap();
++        mb.generation = mb.generation.wrapping_add(1);
++        for slot in &mut mb.jobs {
++            *slot = None;
++        }
++        while mb.active_resource.is_some() {
++            mb = idle.wait(mb).unwrap();
++        }
++        self.first_frame.store(false, Ordering::Release);
++    }
++
++    fn drain_stats(&self) -> (u64, Duration, Duration) {
++        let count = self.readbacks.swap(0, Ordering::Relaxed);
++        let total = self.readback_ns_total.swap(0, Ordering::Relaxed);
++        let max = self.readback_ns_max.swap(0, Ordering::Relaxed);
++        (count, Duration::from_nanos(total), Duration::from_nanos(max))
++    }
++}
++
++impl Drop for AsyncReadback {
++    fn drop(&mut self) {
++        {
++            let (lock, wake, _) = &*self.shared;
++            let mut mb = lock.lock().unwrap();
++            mb.shutdown = true;
++            for slot in &mut mb.jobs {
++                *slot = None;
++            }
++            wake.notify_all();
++        }
++        if let Some(join) = self.join.take() {
++            let _ = join.join();
++        }
++    }
++}
++
+ struct Renderer {
+     lib: Library,
+     capsets: Vec<(u32, Vec<u8>)>,
+@@ -238,7 +492,9 @@ struct Renderer {
+     epoch: u16,
+     hostmem: HostVisible<Hvf>,
+     attach: Option<Attach>,
+-    first_frame: bool,
++    first_frame: Arc<AtomicBool>,
++    skip_idle_primary: bool,
++    async_readback: Option<AsyncReadback>,
+     /// The guest created its first rendering context this boot (`gpu context`).
+     saw_context: bool,
+     /// When `gpu stalled` went out, until the fences pending then are done.
+@@ -309,6 +565,12 @@ impl Renderer {
+             return Err(format!("gfxstream aligns blobs to {alignment} bytes, not {PAGE}"));
+         }
+         let device = callbacks.device().unwrap_or_else(chip_name);
++        let first_frame = Arc::new(AtomicBool::new(false));
++        let async_readback = lib
++            .read_color_buffer_mt
++            .and_then(|read_mt| AsyncReadback::start(read_mt, first_frame.clone()));
++        let skip_idle_primary =
++            std::env::var_os("AVO_SKIP_IDLE_PRIMARY_SCANOUT").as_deref() == Some("1".as_ref());
+         let renderer = Renderer {
+             lib,
+             capsets,
+@@ -318,7 +580,9 @@ impl Renderer {
+             epoch: 1,
+             hostmem: HostVisible::new(HOST_VISIBLE_SIZE, Hvf),
+             attach: None,
+-            first_frame: false,
++            first_frame,
++            skip_idle_primary,
++            async_readback,
+             saw_context: false,
+             stall_mark: None,
+             scratch: Vec::new(),
+@@ -767,6 +1031,9 @@ impl Renderer {
+ 
+     /// Lets go of a resource in gfxstream: out of the guest's view first.
+     fn release(&mut self, id: u32, resource: &Resource) {
++        if let Some(worker) = &self.async_readback {
++            worker.retire_resource(id);
++        }
+         if let Some(blob) = resource.blob {
+             self.hostmem.unmap(id);
+             if blob.mapped {
+@@ -784,8 +1051,6 @@ impl Renderer {
+     fn flush(&mut self, attach: &Attach, id: u32) {
+         self.stats.flushes += 1;
+         let Some(args) = self.resources.get(&id).and_then(|r| r.args) else { return };
+-        // set_scanout lets no other resource onto a scanout; checked here
+-        // too, as the sizes below come from the guest.
+         if !can_scan_out(&args) {
+             return;
+         }
+@@ -795,36 +1060,63 @@ impl Renderer {
+             return;
+         };
+         let (width, height) = (args.width, args.height);
+-        let mut first = None;
+-        let mut failed = false;
+-        {
+-            let mut guard = attach.state.lock().unwrap();
+-            let state = &mut *guard;
++        let first_seen = self.first_frame.load(Ordering::Acquire);
++        let (targets, sink) = {
++            let guard = attach.state.lock().unwrap();
++            let mut targets = Vec::new();
+             for index in 0..MAX_SCANOUTS {
+-                let scanout = state.scanouts[index];
++                let scanout = guard.scanouts[index];
+                 let r = scanout.rect.unwrap_or(Rect { x: 0, y: 0, width, height });
+-                // A rect that does not fit would panic the copy below, with
+-                // the State lock held.
+                 if !scanout.enabled || scanout.resource != id || !r.within(width, height) {
+                     continue;
+                 }
++                if index == 0
++                    && self.skip_idle_primary
++                    && first_seen
++                    && !attach.events.has_pending_snapshot(0)
++                {
++                    continue;
++                }
++                targets.push((index, r));
++            }
++            (targets, guard.sink.clone())
++        };
++        if targets.is_empty() {
++            return;
++        }
++        if let Some(worker) = &self.async_readback {
++            for (index, r) in targets {
++                worker.enqueue(ReadbackJob {
++                    scanout: index,
++                    resource_id: id,
++                    width,
++                    height,
++                    rect: r,
++                    format,
++                    sink: sink.clone(),
++                    events: attach.events.clone(),
++                });
++            }
++            return;
++        }
++        let mut first = None;
++        let mut failed = false;
++        {
++            let mut sink = sink.lock().unwrap();
++            for (index, r) in targets {
+                 let started = Instant::now();
+                 let lib = &self.lib;
+                 let shown = if (r.x, r.y, r.width, r.height) == (0, 0, width, height) {
+-                    state.sink.fill_frame(index, width, height, format, &mut |buffer| read_back(lib, id, width, height, buffer))
++                    sink.fill_frame(index, width, height, format, &mut |buffer| read_back(lib, id, width, height, buffer))
+                 } else {
+-                    // gfxstream reads whole color buffers: the shown part
+-                    // comes from a copy.
+                     let scratch = &mut self.scratch;
+-                    // Up to 1 GiB (can_scan_out): when that cannot be had,
+-                    // the frame is lost, not the process.
+                     let size = width as usize * height as usize * 4;
+                     let room = scratch.try_reserve_exact(size.saturating_sub(scratch.len())).is_ok();
+                     if room {
+                         scratch.resize(size, 0);
+                     }
+                     room && read_back(lib, id, width, height, scratch)
+-                        && state.sink.fill_frame(index, r.width, r.height, format, &mut |buffer| {
++                        && sink.fill_frame(index, r.width, r.height, format, &mut |buffer| {
+                             let row = r.width as usize * 4;
+                             for y in 0..r.height as usize {
+                                 let from = ((r.y as usize + y) * width as usize + r.x as usize) * 4;
+@@ -838,7 +1130,7 @@ impl Renderer {
+                 self.stats.readback_total += took;
+                 self.stats.readback_max = self.stats.readback_max.max(took);
+                 failed |= !shown;
+-                if shown && !self.first_frame && first.is_none() {
++                if shown && !first_seen && first.is_none() {
+                     first = Some(index);
+                 }
+             }
+@@ -846,8 +1138,9 @@ impl Renderer {
+         if failed {
+             self.warn_once(format!("readback {id}"), || format!("resource {id} ({width}x{height}) could not be read back"));
+         }
+-        if let Some(index) = first {
+-            self.first_frame = true;
++        if let Some(index) = first
++            && !self.first_frame.swap(true, Ordering::AcqRel)
++        {
+             attach.events.emit_sticky(format!("gpu first-frame {index}"));
+         }
+     }
+@@ -856,6 +1149,9 @@ impl Renderer {
+     /// the renderer itself stays. The order matters: out of the guest's
+     /// view, contexts, then resources, and only then the guest memory.
+     fn purge(&mut self) {
++        if let Some(worker) = &self.async_readback {
++            worker.clear_all();
++        }
+         self.hostmem.purge();
+         for ctx in std::mem::take(&mut self.contexts) {
+             unsafe { (self.lib.context_destroy)(ctx) };
+@@ -865,7 +1161,7 @@ impl Renderer {
+         }
+         self.fences.clear();
+         self.epoch = self.epoch.wrapping_add(1);
+-        self.first_frame = false;
++        self.first_frame.store(false, Ordering::Release);
+         self.saw_context = false;
+         self.stall_mark = None;
+         self.attach = None;
+@@ -897,6 +1193,12 @@ impl Renderer {
+         if elapsed < STATS_EVERY {
+             return;
+         }
++        if let Some(worker) = &self.async_readback {
++            let (count, total, max) = worker.drain_stats();
++            self.stats.readbacks += count;
++            self.stats.readback_total += total;
++            self.stats.readback_max = self.stats.readback_max.max(max);
++        }
+         let blobs = self.resources.values().filter(|r| r.blob.is_some()).count();
+         // A line while frames flow or anything else changed.
+         let counters = (
+diff --git a/engine/hvf/vmm/src/virtio/input.rs b/engine/hvf/vmm/src/virtio/input.rs
+index a62b931..ad31113 100644
+--- a/engine/hvf/vmm/src/virtio/input.rs
++++ b/engine/hvf/vmm/src/virtio/input.rs
+@@ -282,7 +282,7 @@ fn deliver(state: &mut State) {
+         pending.pop_front();
+         delivered = true;
+     }
+-    if delivered {
++    if delivered && active.queues[0].wants_interrupt(&active.memory) {
+         active.interrupt.signal_queue();
+     }
+ }
+diff --git a/engine/hvf/vmm/src/virtio/mod.rs b/engine/hvf/vmm/src/virtio/mod.rs
+index 4d1445e..28c3dc6 100644
+--- a/engine/hvf/vmm/src/virtio/mod.rs
++++ b/engine/hvf/vmm/src/virtio/mod.rs
+@@ -21,6 +21,7 @@ use std::sync::{Arc, Mutex};
+ 
+ pub const VIRTIO_F_VERSION_1: u64 = 1 << 32;
+ pub const VIRTIO_RING_F_INDIRECT_DESC: u64 = 1 << 28;
++pub const VIRTIO_RING_F_EVENT_IDX: u64 = 1 << 29;
+ 
+ pub const TYPE_BLOCK: u16 = 2;
+ pub const TYPE_CONSOLE: u16 = 3;
+@@ -183,7 +184,7 @@ impl VirtioPci {
+     }
+ 
+     fn offered_features(&self) -> u64 {
+-        self.device.features() | VIRTIO_F_VERSION_1 | VIRTIO_RING_F_INDIRECT_DESC
++        self.device.features() | VIRTIO_F_VERSION_1 | VIRTIO_RING_F_INDIRECT_DESC | VIRTIO_RING_F_EVENT_IDX
+     }
+ 
+     fn common_snapshot(&self) -> [u8; 0x40] {
+@@ -271,7 +272,11 @@ impl VirtioPci {
+         self.status = status;
+         if status & STATUS_DRIVER_OK != 0 && !self.active {
+             self.active = true;
+-            let queues = self.queues.clone();
++            let event_idx = self.driver_features & VIRTIO_RING_F_EVENT_IDX != 0;
++            let mut queues = self.queues.clone();
++            for queue in &mut queues {
++                queue.set_event_idx(event_idx);
++            }
+             self.device.activate(self.memory.clone(), queues, self.interrupt.clone(), self.driver_features);
+         }
+     }
+diff --git a/engine/hvf/vmm/src/virtio/queue.rs b/engine/hvf/vmm/src/virtio/queue.rs
+index 9fcc253..3e23642 100644
+--- a/engine/hvf/vmm/src/virtio/queue.rs
++++ b/engine/hvf/vmm/src/virtio/queue.rs
+@@ -69,21 +69,48 @@ impl Chain {
+ 
+     /// Fills device-writable buffers from `data`; returns the bytes written.
+     pub fn write_all(&self, memory: &GuestMemory, data: &[u8]) -> usize {
++        self.write_slices(memory, &[data])
++    }
++
++    /// Fills device-writable buffers from multiple slices without allocating
++    /// a concatenated temporary buffer.
++    pub fn write_slices(&self, memory: &GuestMemory, slices: &[&[u8]]) -> usize {
+         let mut written = 0;
++        let mut slice_idx = 0;
++        let mut slice_off = 0;
+         for descriptor in self.writable() {
+-            if written == data.len() {
+-                break;
+-            }
+-            let len = (descriptor.len as usize).min(data.len() - written);
+-            if !memory.write(descriptor.address, &data[written..written + len]) {
+-                break;
++            let mut desc_off = 0usize;
++            let desc_len = descriptor.len as usize;
++            while desc_off < desc_len {
++                while slice_idx < slices.len() && slice_off >= slices[slice_idx].len() {
++                    slice_idx += 1;
++                    slice_off = 0;
++                }
++                if slice_idx >= slices.len() {
++                    return written;
++                }
++                let src = &slices[slice_idx][slice_off..];
++                let take = (desc_len - desc_off).min(src.len());
++                let Some(addr) = descriptor.address.checked_add(desc_off as u64) else {
++                    return written;
++                };
++                if !memory.write(addr, &src[..take]) {
++                    return written;
++                }
++                written += take;
++                desc_off += take;
++                slice_off += take;
+             }
+-            written += len;
+         }
+         written
+     }
+ }
+ 
++#[inline]
++fn vring_need_event(event_idx: u16, new_idx: u16, old_idx: u16) -> bool {
++    new_idx.wrapping_sub(event_idx).wrapping_sub(1) < new_idx.wrapping_sub(old_idx)
++}
++
+ #[derive(Debug, Clone)]
+ pub struct Queue {
+     pub max_size: u16,
+@@ -94,11 +121,28 @@ pub struct Queue {
+     pub used_ring: u64,
+     next_avail: u16,
+     next_used: u16,
++    event_idx: bool,
++    signalled_used: u16,
+ }
+ 
+ impl Queue {
+     pub fn new(max_size: u16) -> Queue {
+-        Queue { max_size, size: max_size, ready: false, desc_table: 0, avail_ring: 0, used_ring: 0, next_avail: 0, next_used: 0 }
++        Queue {
++            max_size,
++            size: max_size,
++            ready: false,
++            desc_table: 0,
++            avail_ring: 0,
++            used_ring: 0,
++            next_avail: 0,
++            next_used: 0,
++            event_idx: false,
++            signalled_used: 0,
++        }
++    }
++
++    pub fn set_event_idx(&mut self, enabled: bool) {
++        self.event_idx = enabled;
+     }
+ 
+     pub fn reset(&mut self) {
+@@ -109,21 +153,39 @@ impl Queue {
+         self.ready && self.size > 0 && self.size <= self.max_size && self.size.is_power_of_two()
+     }
+ 
+-    /// Takes the next available request, if any.
++    /// Takes the next available request, if any. When `VIRTIO_RING_F_EVENT_IDX`
++    /// is negotiated, updates `avail_event` on every advance (so bounded-batch
++    /// or single-shot RX consumers never leave a stale threshold) and re-checks
++    /// `avail.idx` after a full barrier upon draining so racing kicks are never lost.
+     pub fn pop(&mut self, memory: &GuestMemory) -> Option<Chain> {
+         if !self.is_valid() {
+             return None;
+         }
+-        // Ring addresses are the guest's: one that would wrap past 2^64 is no RAM.
+-        let avail_idx = memory.read_u16(self.avail_ring.checked_add(2)?)?;
++        let avail_idx_addr = self.avail_ring.checked_add(2)?;
++        let avail_event_addr = if self.event_idx {
++            self.used_ring.checked_add(4 + self.size as u64 * 8)
++        } else {
++            None
++        };
++        let mut avail_idx = memory.read_u16(avail_idx_addr)?;
+         if avail_idx == self.next_avail {
+-            return None;
++            if let Some(addr) = avail_event_addr {
++                memory.write_u16(addr, self.next_avail);
++                fence(Ordering::SeqCst);
++                avail_idx = memory.read_u16(avail_idx_addr)?;
++            }
++            if avail_idx == self.next_avail {
++                return None;
++            }
+         }
+         // Read the ring entry only after seeing the index that published it.
+         fence(Ordering::Acquire);
+         let slot = (self.next_avail % self.size) as u64;
+         let head = memory.read_u16(self.avail_ring.checked_add(4 + slot * 2)?)?;
+         self.next_avail = self.next_avail.wrapping_add(1);
++        if let Some(addr) = avail_event_addr {
++            memory.write_u16(addr, self.next_avail);
++        }
+         let descriptors = self.walk(memory, head)?;
+         Some(Chain { head, descriptors })
+     }
+@@ -180,9 +242,32 @@ impl Queue {
+         fence(Ordering::SeqCst);
+     }
+ 
+-    /// False when the driver asked not to be interrupted (VRING_AVAIL_F_NO_INTERRUPT).
+-    pub fn wants_interrupt(&self, memory: &GuestMemory) -> bool {
+-        memory.read_u16(self.avail_ring).map(|flags| flags & AVAIL_F_NO_INTERRUPT == 0).unwrap_or(true)
++    /// False when the driver suppressed interrupts via `VRING_AVAIL_F_NO_INTERRUPT`
++    /// or `VIRTIO_RING_F_EVENT_IDX` (`used_event`).
++    pub fn wants_interrupt(&mut self, memory: &GuestMemory) -> bool {
++        if !self.event_idx {
++            return memory
++                .read_u16(self.avail_ring)
++                .map(|flags| flags & AVAIL_F_NO_INTERRUPT == 0)
++                .unwrap_or(true);
++        }
++        let Some(used_event_addr) = self.avail_ring.checked_add(4 + self.size as u64 * 2) else {
++            return true;
++        };
++        let Some(used_event) = memory.read_u16(used_event_addr) else {
++            return true;
++        };
++        let old = self.signalled_used;
++        let new = self.next_used;
++        if vring_need_event(used_event, new, old) {
++            self.signalled_used = new;
++            true
++        } else {
++            if new.wrapping_sub(old) >= 0x8000 {
++                self.signalled_used = new.wrapping_sub(0x4000);
++            }
++            false
++        }
+     }
+ }
+ 
+@@ -235,4 +320,57 @@ mod tests {
+         queue.used_ring = u64::MAX - 3;
+         queue.add_used(&memory, 1, 0);
+     }
++
++    #[test]
++    fn event_idx_handles_partial_drain_wraparound_and_interrupt_suppression() {
++        let memory = memory();
++        let mut q = Queue::new(4);
++        q.size = 4;
++        q.ready = true;
++        q.set_event_idx(true);
++        q.desc_table = RAM + 0x1000;
++        q.avail_ring = RAM + 0x2000;
++        q.used_ring = RAM + 0x3000;
++        for i in 0..4u64 {
++            let base = q.desc_table + i * 16;
++            memory.write(base, &(RAM + 0x4000 + i * 64).to_le_bytes());
++            memory.write_u32(base + 8, 16);
++            memory.write_u16(base + 12, 0);
++            memory.write_u16(base + 14, 0);
++        }
++        let avail_event_addr = q.used_ring + 4 + 4 * 8;
++        let used_event_addr = q.avail_ring + 4 + 4 * 2;
++
++        // Queue 2 items and pop ONLY 1 (partial drain without hitting None!).
++        memory.write_u16(q.avail_ring + 4, 0);
++        memory.write_u16(q.avail_ring + 6, 1);
++        memory.write_u16(q.avail_ring + 2, 2);
++        assert_eq!(q.pop(&memory).unwrap().head, 0);
++        // avail_event MUST already be updated to 1 even before draining item 2!
++        assert_eq!(memory.read_u16(avail_event_addr), Some(1));
++        assert_eq!(q.pop(&memory).unwrap().head, 1);
++        assert_eq!(memory.read_u16(avail_event_addr), Some(2));
++        assert!(q.pop(&memory).is_none());
++
++        // Test u16 wraparound across 65535 -> 0 -> 1 for both avail and used_event.
++        q.next_avail = 65535;
++        q.next_used = 65535;
++        q.signalled_used = 65535;
++        memory.write_u16(q.avail_ring + 4 + (65535 % 4) * 2, 2);
++        memory.write_u16(q.avail_ring + 4 + (0 % 4) * 2, 3);
++        memory.write_u16(q.avail_ring + 2, 1); // wrapped 65535 + 2 == 1
++        // Guest wants interrupt only when used reaches 0 (after item at 65535 finishes).
++        memory.write_u16(used_event_addr, 65535);
++        assert_eq!(q.pop(&memory).unwrap().head, 2);
++        assert_eq!(memory.read_u16(avail_event_addr), Some(0));
++        q.add_used(&memory, 2, 0);
++        assert!(q.wants_interrupt(&memory), "crossing used_event=65535 -> next_used=0 triggers IRQ");
++        assert!(!q.wants_interrupt(&memory), "duplicate check without advance is suppressed");
++
++        // Guest leaves used_event at 65535 while next item advances next_used 0 -> 1: suppressed!
++        assert_eq!(q.pop(&memory).unwrap().head, 3);
++        assert_eq!(memory.read_u16(avail_event_addr), Some(1));
++        q.add_used(&memory, 3, 0);
++        assert!(!q.wants_interrupt(&memory), "used_event=65535 suppresses IRQ for 0 -> 1");
++    }
+ }
+diff --git a/engine/hvf/vmm/src/virtio/vsock.rs b/engine/hvf/vmm/src/virtio/vsock.rs
+index 67fc795..553f532 100644
+--- a/engine/hvf/vmm/src/virtio/vsock.rs
++++ b/engine/hvf/vmm/src/virtio/vsock.rs
+@@ -36,7 +36,7 @@ const OP_CREDIT_REQUEST: u16 = 7;
+ const TYPE_STREAM: u16 = 1;
+ 
+ /// Receive buffer each host-side connection offers the guest.
+-const HOST_BUFFER: u32 = 256 * 1024;
++const HOST_BUFFER: u32 = 2 * 1024 * 1024;
+ 
+ #[derive(Clone, Copy, Default)]
+ struct Header {
+@@ -127,8 +127,26 @@ impl Connection {
+         static SERIAL: AtomicU64 = AtomicU64::new(1);
+         // Writes come from vCPUs, which must never wait for the host's
+         // reader; the pump and drain threads poll instead (`wait_for`).
+-        // macOS ignores MSG_DONTWAIT on these sockets.
++        // macOS ignores MSG_DONTWAIT on these sockets, and XNU defaults
++        // AF_UNIX stream buffers to 8 KiB — expand them to 1 MiB for ADB/file I/O.
+         let _ = stream.set_nonblocking(true);
++        let sock_buf: libc::c_int = 1024 * 1024;
++        unsafe {
++            let _ = libc::setsockopt(
++                stream.as_raw_fd(),
++                libc::SOL_SOCKET,
++                libc::SO_SNDBUF,
++                (&sock_buf as *const libc::c_int).cast(),
++                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
++            );
++            let _ = libc::setsockopt(
++                stream.as_raw_fd(),
++                libc::SOL_SOCKET,
++                libc::SO_RCVBUF,
++                (&sock_buf as *const libc::c_int).cast(),
++                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
++            );
++        }
+         Connection {
+             phase,
+             stream,
+@@ -367,14 +385,14 @@ fn flush(state: &mut State) {
+         let room = chain.writable_len();
+         if room < HEADER {
+             active.queues[RX].add_used(&active.memory, chain.head, 0);
++            delivered = true;
+             continue;
+         }
+         let mut header = *header;
+         let take = payload.len().min(room - HEADER);
+         header.len = take as u32;
+-        let mut packet = header.bytes().to_vec();
+-        packet.extend_from_slice(&payload[..take]);
+-        let written = chain.write_all(&active.memory, &packet);
++        let hdr_bytes = header.bytes();
++        let written = chain.write_slices(&active.memory, &[&hdr_bytes, &payload[..take]]);
+         active.queues[RX].add_used(&active.memory, chain.head, written as u32);
+         delivered = true;
+         if take == payload.len() {
+@@ -384,14 +402,14 @@ fn flush(state: &mut State) {
+             state.pending.front_mut().unwrap().1 = rest;
+         }
+     }
+-    if delivered {
++    if delivered && active.queues[RX].wants_interrupt(&active.memory) {
+         active.interrupt.signal_queue();
+     }
+ }
+ 
+ /// Copies host stream data to the guest within the guest's credit.
+ fn pump(shared: Arc<Shared>, key: Key, mut stream: UnixStream) {
+-    let mut buffer = vec![0u8; 64 * 1024];
++    let mut buffer = vec![0u8; 256 * 1024];
+     loop {
+         // Wait for credit before reading, so the host side sees backpressure.
+         let credit = {
+@@ -441,6 +459,7 @@ impl Shared {
+         let mut state = self.state.lock().unwrap();
+         let Some(mut active) = state.active.take() else { return };
+         let mut packets = Vec::new();
++        let mut completed = false;
+         while let Some(chain) = active.queues[TX].pop(&active.memory) {
+             if let Some(bytes) = chain.read_all(&active.memory) {
+                 if bytes.len() >= HEADER {
+@@ -448,8 +467,11 @@ impl Shared {
+                 }
+             }
+             active.queues[TX].add_used(&active.memory, chain.head, 0);
++            completed = true;
++        }
++        if completed && active.queues[TX].wants_interrupt(&active.memory) {
++            active.interrupt.signal_queue();
+         }
+-        active.interrupt.signal_queue();
+         state.active = Some(active);
+         for (header, payload) in packets {
+             self.packet(&mut state, header, payload);

@@ -14,24 +14,30 @@ def run(*args):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--skip-build", action="store_true")
+    parser.add_argument("--release", action="store_true",
+                        help="Package full LTO release binaries instead of development binaries")
     parser.add_argument("--output", type=Path, default=ROOT / "dist/GlidePod.app",
                         help="Local bundle under dist; use a separate path for an active development app")
     args = parser.parse_args()
     bundle = args.output.resolve()
     if not bundle.is_relative_to(ROOT / "dist") or bundle.suffix != ".app":
         parser.error("Output must be an .app bundle inside this project's dist directory")
+    profile_dir = ROOT / ("target/release" if args.release else "target/debug")
     if not args.skip_build:
         run("python3", "tools/build-android.py")
-        run("cargo", "build", "--workspace", "--locked")
+        cargo_cmd = ["cargo", "build", "--workspace", "--locked"]
+        if args.release:
+            cargo_cmd.append("--release")
+        run(*cargo_cmd)
     macos = bundle / "Contents/MacOS"
     resources = bundle / "Contents/Resources"
     macos.mkdir(parents=True, exist_ok=True)
     resources.mkdir(parents=True, exist_ok=True)
     for binary in ("glidepod", "glidepodctl"):
-        shutil.copy2(ROOT / "target/debug" / binary, macos / binary)
+        shutil.copy2(profile_dir / binary, macos / binary)
     run("xcrun", "swiftc", "-O", ROOT / "macos/packaging/AppLauncher.swift", "-o", macos / "glidepod-launcher")
     run("codesign", "--force", "--sign", "-", macos / "glidepod-launcher")
-    shutil.copy2(macos / "glidepod-launcher", ROOT / "target/debug/glidepod-launcher")
+    shutil.copy2(macos / "glidepod-launcher", profile_dir / "glidepod-launcher")
     (resources / "android").mkdir(exist_ok=True)
     for name in ("glidepod-bridge.jar", "glidepod-widgets.apk", "glidepod-input.apk", "glidepod-files.apk", "glidepod-notifications.apk", "glidepod-benchmark.apk", "glidepod-vulkan.apk"):
         shutil.copy2(ROOT / "target/android" / name, resources / "android" / name)
